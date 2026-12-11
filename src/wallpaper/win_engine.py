@@ -405,6 +405,23 @@ class WinAutoPauseWatcher:
         self._thread: Optional[threading.Thread] = None
         self._is_paused = False
 
+    @staticmethod
+    def _preferred_backends(win_ver: Optional[tuple[int, int]] = None) -> list[str]:
+        """
+        Return ordered mpv VO backends. On Windows 7 (<= 6.1), DXGI bitblt-model
+        d3d11 swapchains fail to composite after cross-process SetParent into WorkerW #2
+        (leaving COLOR_BTNFACE #F0F0F0), so prefer gpu-angle and D3D9Ex direct3d instead.
+        """
+        if win_ver is None:
+            if hasattr(sys, "getwindowsversion"):
+                v = sys.getwindowsversion()
+                win_ver = (v.major, v.minor)
+            else:
+                win_ver = (10, 0)
+        if win_ver <= (6, 1):
+            return ["gpu-angle", "direct3d", "gpu-gl-win"]
+        return ["gpu-d3d11", "gpu-angle", "gpu-gl-win", "direct3d"]
+
     def start(self) -> None:
         if self.mode == "off":
             log.info("WinAutoPauseWatcher disabled (mode=off)")
@@ -420,6 +437,38 @@ class WinAutoPauseWatcher:
             self._thread.join(timeout=1.0)
             self._thread = None
         log.info("WinAutoPauseWatcher stopped")
+
+    def _should_pause_for_foreground(
+        self,
+        fg_pid: int,
+        cls_name: str,
+        fg_title: str,
+        is_zoomed: bool,
+        fg_rect: tuple[int, int, int, int],
+        sw: int,
+        sh: int,
+    ) -> bool:
+        """Determine whether mpv should pause given the current foreground window."""
+        if fg_pid == os.getpid() or (self.mpv_pid and fg_pid == self.mpv_pid):
+            return False
+        if cls_name in (
+            "Progman", "WorkerW", "Shell_TrayWnd",
+            "TrayNotifyWnd", "MSTaskSwWClass", "MSTaskListWClass",
+            "TaskListThumbnailWnd", "NotifyIconOverflowWindow",
+            "DV2ControlHost", "TaskSwitcherWnd",
+            "Qt5152QWindowToolSaveBits",
+            "DesktopCanvasWindow", "DesktopSuiteWin7MpvHost", "mpv",
+        ):
+            return False
+        if cls_name == "Button" and fg_title == "Start":
+            return False
+        if self.mode == "focus":
+            return True
+        if self.mode == "maximized":
+            left, top, right, bottom = fg_rect
+            is_fullscreen = left <= 0 and top <= 0 and right >= sw and bottom >= sh
+            return is_zoomed or is_fullscreen
+        return False
 
     def _loop(self) -> None:
         if sys.platform != "win32":
@@ -446,31 +495,15 @@ class WinAutoPauseWatcher:
                 is_zoomed = False
                 fg_rect = (0, 0, 0, 0)
 
-                if fg_pid.value == os.getpid() or (self.mpv_pid and fg_pid.value == self.mpv_pid):
-                    should_pause = False
-                else:
-                    if cls_name in (
-                        "Progman", "WorkerW", "Shell_TrayWnd",
-                        "TaskListThumbnailWnd", "NotifyIconOverflowWindow",
-                        "DV2ControlHost", "TaskSwitcherWnd",
-                        "Qt5152QWindowToolSaveBits",
-                        "DesktopCanvasWindow", "DesktopSuiteWin7MpvHost", "mpv",
-                    ):
-                        should_pause = False
-                    elif self.mode == "focus":
-                        should_pause = True
-                    elif self.mode == "maximized":
-                        is_zoomed = bool(user32.IsZoomed(hwnd))
-                        rect = wintypes.RECT()
-                        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                        fg_rect = (rect.left, rect.top, rect.right, rect.bottom)
-                        is_fullscreen = (
-                            rect.left <= 0 and rect.top <= 0 and
-                            rect.right >= sw and rect.bottom >= sh
-                        )
-                        should_pause = is_zoomed or is_fullscreen
-                    else:
-                        should_pause = False
+                if self.mode == "maximized":
+                    is_zoomed = bool(user32.IsZoomed(hwnd))
+                    rect = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                    fg_rect = (rect.left, rect.top, rect.right, rect.bottom)
+
+                should_pause = self._should_pause_for_foreground(
+                    fg_pid.value, cls_name, fg_title, is_zoomed, fg_rect, sw, sh,
+                )
 
                 if should_pause != self._is_paused:
                     log.info(
@@ -855,6 +888,23 @@ class WinWallpaperEngine:
         cmd.append(str(video_path))
         return cmd
 
+    @staticmethod
+    def _preferred_backends(win_ver: Optional[tuple[int, int]] = None) -> list[str]:
+        """
+        Return ordered mpv VO backends. On Windows 7 (<= 6.1), DXGI bitblt-model
+        d3d11 swapchains fail to composite after cross-process SetParent into WorkerW #2
+        (leaving COLOR_BTNFACE #F0F0F0), so prefer gpu-angle and D3D9Ex direct3d instead.
+        """
+        if win_ver is None:
+            if hasattr(sys, "getwindowsversion"):
+                v = sys.getwindowsversion()
+                win_ver = (v.major, v.minor)
+            else:
+                win_ver = (10, 0)
+        if win_ver <= (6, 1):
+            return ["gpu-angle", "direct3d", "gpu-gl-win"]
+        return ["gpu-d3d11", "gpu-angle", "gpu-gl-win", "direct3d"]
+
     def start(
         self,
         video_path: str,
@@ -904,7 +954,7 @@ class WinWallpaperEngine:
             workerw_target, rect.right - rect.left, rect.bottom - rect.top, sys_w, sys_h, screen_w, screen_h,
         )
 
-        backends = ["gpu-d3d11", "gpu-angle", "gpu-gl-win", "direct3d"]
+        backends = self._preferred_backends()
 
         for backend in backends:
             unique_id = uuid.uuid4().hex[:8]
@@ -976,7 +1026,7 @@ class WinWallpaperEngine:
                         hw_cur = None
                         vo_ready_at = None
                         verify_start = time.time()
-                        while time.time() - verify_start < 1.8 and self._proc.poll() is None:
+                        while time.time() - verify_start < 3.0 and self._proc.poll() is None:
                             res_vo = self._ipc.send_command(["get_property", "vo-configured"])
                             res_cvo = self._ipc.send_command(["get_property", "current-vo"])
                             res_hw = self._ipc.send_command(["get_property", "hwdec-current"])
@@ -1031,10 +1081,6 @@ class WinWallpaperEngine:
                     )
                     err_swp = kernel32.GetLastError()
                     user32.ShowWindow(mpv_hwnd, SW_SHOWNA)
-                    user32.RedrawWindow(
-                        mpv_hwnd, None, None,
-                        RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW,
-                    )
                     # Purge any Explorer shell-hook taskbar entry queued during creation/show
                     self._scrub_mpv_taskbar_windows(self._proc.pid, mpv_hwnd, workerw_target, screen_w, screen_h)
 

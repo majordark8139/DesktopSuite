@@ -207,9 +207,25 @@ class TestWinWallpaperEngineCommands(unittest.TestCase):
                 ok = eng.start(str(vid))
 
         self.assertFalse(ok)
-        self.assertEqual(len(spawned), 4)
+        self.assertGreaterEqual(len(spawned), 3)
         self.assertTrue(all(p.killed for p in spawned), "All timed-out mpv processes must be killed")
         self.assertIsNone(eng._proc)
+
+    def test_win7_skips_gpu_d3d11_and_autopause_ignores_start_button(self):
+        from src.wallpaper.win_engine import WinAutoPauseWatcher, WinMpvIPC, WinWallpaperEngine
+
+        win7_backends = WinWallpaperEngine._preferred_backends((6, 1))
+        self.assertNotIn("gpu-d3d11", win7_backends)
+        self.assertEqual(win7_backends[0], "gpu-angle")
+        self.assertIn("direct3d", win7_backends)
+
+        win10_backends = WinWallpaperEngine._preferred_backends((10, 0))
+        self.assertEqual(win10_backends[0], "gpu-d3d11")
+
+        watcher = WinAutoPauseWatcher(WinMpvIPC(r"\\.\pipe\dummy"), mode="focus")
+        self.assertFalse(watcher._should_pause_for_foreground(4024, "Button", "Start", False, (0, 0, 0, 0), 1366, 768))
+        self.assertFalse(watcher._should_pause_for_foreground(4024, "WorkerW", "", False, (0, 0, 1366, 768), 1366, 768))
+        self.assertTrue(watcher._should_pause_for_foreground(9999, "Chrome_WidgetWin_1", "New Tab", False, (0, 0, 800, 600), 1366, 768))
 
 
 try:
