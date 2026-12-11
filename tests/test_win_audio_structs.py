@@ -303,6 +303,82 @@ class TestSharedCairoQtSurface(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    @unittest.skipUnless(
+        sys.platform == "win32" and _HAS_NUMPY and _HAS_CAIRO_QT,
+        "Requires win32 + PyQt5 + cairo + numpy",
+    )
+    def test_bundled_font_weights_and_text_drop_shadow(self):
+        from PyQt5.QtGui import QFont, QFontInfo
+        import cairo
+        from src.core.win7_font_engine import BundledFontRegistry, SharedCairoQtSurface
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        reg = BundledFontRegistry()
+        loaded = reg.load_fonts_from_directory(_ROOT / "assets" / "fonts")
+        self.assertGreaterEqual(loaded, 10)
+
+        self.assertIn(QFont.Normal, reg.available_weights.get("Montserrat", []))
+        self.assertIn(QFont.Bold, reg.available_weights.get("Montserrat", []))
+        self.assertIn(QFont.Normal, reg.available_weights.get("Cinzel", []))
+        self.assertIn(QFont.Bold, reg.available_weights.get("Cinzel", []))
+        self.assertIn(QFont.Bold, reg.available_weights.get("Orbitron", []))
+        self.assertIn(QFont.Bold, reg.available_weights.get("Caveat", []))
+
+        q_mont_norm = reg.resolve_qfont("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL, 24.0)
+        q_mont_bold = reg.resolve_qfont("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD, 24.0)
+        q_orb_bold = reg.resolve_qfont("Orbitron", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD, 24.0)
+        q_cinzel_norm = reg.resolve_qfont("Cinzel", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL, 24.0)
+        q_caveat_bold = reg.resolve_qfont("Caveat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD, 24.0)
+
+        self.assertEqual(QFontInfo(q_mont_norm).weight(), QFont.Normal)
+        self.assertEqual(QFontInfo(q_mont_bold).weight(), QFont.Bold)
+        self.assertGreater(QFontInfo(q_mont_bold).weight(), QFontInfo(q_mont_norm).weight())
+        self.assertEqual(QFontInfo(q_orb_bold).weight(), QFont.Bold)
+        self.assertEqual(QFontInfo(q_cinzel_norm).weight(), QFont.Normal)
+        self.assertEqual(QFontInfo(q_caveat_bold).weight(), QFont.Bold)
+
+        surface = SharedCairoQtSurface(160, 80, reg)
+        try:
+            # 1. With text_shadow=True, bright text leaves non-transparent dark shadow pixels
+            surface.clear_transparent()
+            ctx = surface.create_context(text_shadow=True)
+            ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
+            ctx.set_font_size(40.0)
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+            ctx.move_to(20.0, 50.0)
+            ctx.show_text("II")
+            img_shadow = surface.get_blit_qimage()
+
+            shadow_dark_pixels = 0
+            for x in range(15, 70):
+                for y in range(15, 65):
+                    col = img_shadow.pixelColor(x, y)
+                    if col.alpha() > 10 and col.red() < 20 and col.green() < 20 and col.blue() < 20:
+                        shadow_dark_pixels += 1
+            self.assertGreater(shadow_dark_pixels, 0, "Expected dark drop-shadow edge pixels around bright text")
+
+            # 2. With text_shadow=False, pure white text produces zero dark shadow pixels
+            surface.clear_transparent()
+            ctx_plain = surface.create_context(text_shadow=False)
+            ctx_plain.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
+            ctx_plain.set_font_size(40.0)
+            ctx_plain.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+            ctx_plain.move_to(20.0, 50.0)
+            ctx_plain.show_text("II")
+            img_plain = surface.get_blit_qimage()
+
+            plain_dark_pixels = 0
+            for x in range(15, 70):
+                for y in range(15, 65):
+                    col = img_plain.pixelColor(x, y)
+                    if col.alpha() > 10 and col.red() < 20 and col.green() < 20 and col.blue() < 20:
+                        plain_dark_pixels += 1
+            self.assertEqual(plain_dark_pixels, 0, "Expected zero dark shadow pixels when text_shadow=False")
+        finally:
+            surface.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,6 +62,7 @@ class TestAppConfigDefaults(unittest.TestCase):
         from src.core.config import ConfigManager, DEFAULTS
 
         self.assertIn("app", DEFAULTS)
+        self.assertTrue(DEFAULTS["canvas"]["text_shadow"])
         self.assertTrue(DEFAULTS["app"]["close_to_tray"])
         self.assertFalse(DEFAULTS["app"]["minimize_to_tray"])
         self.assertFalse(DEFAULTS["app"]["start_minimized"])
@@ -72,9 +73,38 @@ class TestAppConfigDefaults(unittest.TestCase):
             cfg_path.write_text('{"wallpaper": {"fps_limit": "24"}}', encoding="utf-8")
             mgr = ConfigManager(config_path=cfg_path)
             self.assertEqual(mgr.get("wallpaper.fps_limit"), "24")
+            self.assertTrue(mgr.get("canvas.text_shadow"))
             self.assertTrue(mgr.get("app.close_to_tray"))
             self.assertFalse(mgr.get("app.minimize_to_tray"))
             self.assertEqual(mgr.get("app.quit_shortcut"), "Disabled")
+
+    def test_bundled_fonts_are_static_with_expected_weights(self):
+        import struct
+
+        fonts_dir = _ROOT / "assets" / "fonts"
+        weights: dict[str, int] = {}
+        for font_file in sorted(fonts_dir.glob("*")):
+            if font_file.suffix.lower() not in (".ttf", ".otf"):
+                continue
+            data = font_file.read_bytes()
+            num_tables = struct.unpack(">H", data[4:6])[0]
+            tables = {
+                data[12 + i * 16 : 16 + i * 16].decode("latin1"): struct.unpack(
+                    ">II", data[20 + i * 16 : 28 + i * 16]
+                )
+                for i in range(num_tables)
+            }
+            self.assertNotIn("fvar", tables, f"Variable font broke Qt FreeType weight selection: {font_file.name}")
+            self.assertIn("OS/2", tables, f"Missing OS/2 table in {font_file.name}")
+            weights[font_file.name] = struct.unpack(">H", data[tables["OS/2"][0] + 4 : tables["OS/2"][0] + 6])[0]
+
+        self.assertEqual(weights["Montserrat-Light.ttf"], 300)
+        self.assertEqual(weights["Montserrat-Regular.ttf"], 400)
+        self.assertEqual(weights["Montserrat-Bold.ttf"], 700)
+        self.assertEqual(weights["Orbitron-Bold.ttf"], 700)
+        self.assertEqual(weights["Cinzel-Regular.ttf"], 400)
+        self.assertEqual(weights["Cinzel-Bold.ttf"], 700)
+        self.assertEqual(weights["Caveat-Bold.ttf"], 700)
 
 
 class TestWinWallpaperEngineCommands(unittest.TestCase):

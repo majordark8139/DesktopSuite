@@ -131,6 +131,9 @@ DEFAULTS: dict[str, Any] = {
         # Master canvas scale multiplier (0.5 to 2.5).
         "scale": 1.0,
 
+        # Subtle dark drop shadow behind clock/date text for legibility on bright video frames.
+        "text_shadow": True,
+
         # Independent element scaling toggle and individual scale multipliers (0.4 to 3.0).
         "independent_scales": False,
         "clock_scale": 1.0,

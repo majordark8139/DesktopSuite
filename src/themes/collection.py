@@ -189,7 +189,7 @@ class MondMinimalTheme(BaseTheme):
 
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
         ctx.set_font_size(date_sz)
-        self.set_hex_color(ctx, date_color, alpha=0.92)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
 
         date_extents = [ctx.text_extents(ch) for ch in date_str]
         total_date_w = sum(ext.x_advance for ext in date_extents) + date_tracking * (len(date_str) - 1)
@@ -216,16 +216,16 @@ class MondMinimalTheme(BaseTheme):
         scale = float(scale or 1.0)
         clock_color = cfg.get("clock_color", "#FFFFFF")
 
-        # Dashed Time: "- HH:MM -" in "Montserrat", size ~ 15 * scale
+        # Dashed Time: "- HH:MM -" in "Montserrat", size ~ 17 * scale
         dashed_time = f"- {time_data.time_str} -"
-        time_sz = 15.0 * scale
+        time_sz = 17.0 * scale
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
         ctx.set_font_size(time_sz)
-        self.set_hex_color(ctx, clock_color, alpha=0.95)
+        self.set_hex_color(ctx, clock_color, alpha=0.96)
 
         ext = ctx.text_extents(dashed_time)
         tx = (float(width) / 2.0) - (ext.width / 2.0) - ext.x_bearing
-        ty = 20.0 * scale
+        ty = 22.0 * scale
         ctx.move_to(tx, ty)
         ctx.show_text(dashed_time)
 
@@ -467,12 +467,12 @@ class SonderAxisTheme(BaseTheme):
         ctx.line_to(cx, float(height))
         ctx.stroke()
 
-        line1_y = 12.0 * scale
+        line1_y = 11.0 * scale
 
-        # 2. Line 1 (Greeting 1): "GOOD" in Montserrat Bold (size 10 * scale, tracking 3px * scale)
+        # 2. Line 1 (Greeting 1): "GOOD" in Montserrat Bold (size 11.5 * scale, tracking 3px * scale)
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
-        ctx.set_font_size(10.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.90)
+        ctx.set_font_size(11.5 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
 
         g1_text = "GOOD"
         g1_track = 3.0 * scale
@@ -484,14 +484,14 @@ class SonderAxisTheme(BaseTheme):
             ctx.show_text(ch)
             curr_x += ext.x_advance + g1_track
 
-        # 3. Line 2 (Greeting 2): Contextual "MORNING" / "AFTERNOON" / "EVENING" (Y-offset +14 * scale)
+        # 3. Line 2 (Greeting 2): Contextual "MORNING" / "AFTERNOON" / "EVENING" (Y-offset +15 * scale)
         hr = time_data.hour
         context = (
             "MORNING" if hr < 12
             else "AFTERNOON" if hr < 18
             else "EVENING"
         )
-        line2_y = line1_y + (14.0 * scale)
+        line2_y = line1_y + (15.0 * scale)
         g2_exts = [ctx.text_extents(ch) for ch in context]
         g2_total_w = sum(ext.x_advance for ext in g2_exts) + g1_track * (len(context) - 1)
         curr_x = cx - (g2_total_w / 2.0)
@@ -515,16 +515,16 @@ class SonderAxisTheme(BaseTheme):
         ctx.move_to(day_x, line3_y)
         ctx.show_text(day_3)
 
-        # 5. Line 4 (Date): Micro uppercase date "DD MONTH" in Montserrat Bold (size 11 * scale, tracking 2px * scale, Y-offset +78 * scale)
+        # 5. Line 4 (Date): Uppercase date "DD MONTH" in Montserrat Bold (size 12.5 * scale, tracking 2px * scale)
         month_name = time.strftime("%B", time.localtime()).upper()
         date_text = f"{time_data.day:02d} {month_name}"
-        date_sz = 11.0 * scale
+        date_sz = 12.5 * scale
         date_track = 2.0 * scale
         line4_y = line1_y + (78.0 * scale)
 
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
         ctx.set_font_size(date_sz)
-        self.set_hex_color(ctx, date_color, alpha=0.90)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
 
         d_exts = [ctx.text_extents(ch) for ch in date_text]
         d_total_w = sum(ext.x_advance for ext in d_exts) + date_track * (len(date_text) - 1)
@@ -562,16 +562,16 @@ class SonderAxisTheme(BaseTheme):
             ampm = "AM" if time_data.hour < 12 else "PM"
             time_str = f"{hr_12:02d}:{time_data.minute:02d} {ampm}"
 
-        time_sz = 12.0 * scale
+        time_sz = 15.0 * scale
         time_track = 1.5 * scale
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
         ctx.set_font_size(time_sz)
-        self.set_hex_color(ctx, clock_color, alpha=0.95)
+        self.set_hex_color(ctx, clock_color, alpha=0.96)
 
         t_exts = [ctx.text_extents(ch) for ch in time_str]
         t_total_w = sum(ext.x_advance for ext in t_exts) + time_track * (len(time_str) - 1)
         curr_x = cx - (t_total_w / 2.0)
-        ty = 18.0 * scale
+        ty = 20.0 * scale
         for ch, ext in zip(time_str, t_exts):
             ctx.move_to(curr_x, ty)
             ctx.show_text(ch)
@@ -708,16 +708,16 @@ class WildYouthTheme(BaseTheme):
 
         cx = float(width) / 2.0
 
-        # Line 1: Uppercase "WEEKDAY | MONTH DD" in "Montserrat" Bold, size ~ 12 * date_scale, tracking ~ 2.5px
+        # Line 1: Uppercase "WEEKDAY | MONTH DD" in "Montserrat" Bold
         month_day = time.strftime("%B %d", time.localtime()).upper()
         line1_text = f"{time_data.day_str.upper()} | {month_day}"
-        l1_sz = 12.0 * scale
+        l1_sz = 13.0 * scale
         l1_track = 2.5 * scale
         l1_y = 18.0 * scale
 
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
         ctx.set_font_size(l1_sz)
-        self.set_hex_color(ctx, date_color, alpha=0.92)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
 
         l1_exts = [ctx.text_extents(ch) for ch in line1_text]
         l1_total_w = sum(ext.x_advance for ext in l1_exts) + l1_track * (len(line1_text) - 1)
@@ -727,15 +727,15 @@ class WildYouthTheme(BaseTheme):
             ctx.show_text(ch)
             curr_x += ext.x_advance + l1_track
 
-        # Line 2: Year / micro-subtext ~ 10 * date_scale
+        # Line 2: Year / micro-subtext
         line2_text = f"— {time_data.year} —"
-        l2_sz = 10.0 * scale
+        l2_sz = 12.0 * scale
         l2_track = 2.0 * scale
-        line2_y = l1_y + (18.0 * scale)
+        line2_y = l1_y + (20.0 * scale)
 
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
         ctx.set_font_size(l2_sz)
-        self.set_hex_color(ctx, date_color, alpha=0.75)
+        self.set_hex_color(ctx, date_color, alpha=0.90)
 
         l2_exts = [ctx.text_extents(ch) for ch in line2_text]
         l2_total_w = sum(ext.x_advance for ext in l2_exts) + l2_track * (len(line2_text) - 1)
@@ -1025,10 +1025,10 @@ class VerticalOverlapTheme(BaseTheme):
         suffix = _ordinal_suffix(time_data.day)
         date_text = f"{time_data.day}{suffix} {month_abbr}, {time_data.year}"
 
-        font_size = 12.0 * scale
+        font_size = 13.0 * scale
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
         ctx.set_font_size(font_size)
-        self.set_hex_color(ctx, date_color, alpha=0.88)
+        self.set_hex_color(ctx, date_color, alpha=0.92)
         ext = ctx.text_extents(date_text)
         # Align crisp right relative to standard component width 430 * scale
         right_x = max(0.0, (430.0 * scale) - ext.width - (8.0 * scale))
@@ -1156,9 +1156,9 @@ class TextimeTheme(ThemeBase):
         date_text = f"{time_data.day_str.upper()}, {time_data.day} {month_name} {time_data.year}"
 
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(11.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.85)
-        _show_tracked_text(ctx, date_text, cx, 30.0 * scale, tracking=3.0 * scale)
+        ctx.set_font_size(12.5 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.94)
+        _show_tracked_text(ctx, date_text, cx, 30.0 * scale, tracking=2.2 * scale)
 
     def draw_visualizer(
         self,
@@ -1258,11 +1258,11 @@ class LumieroTheme(ThemeBase):
         date_color = cfg.get("date_color", "#D0D0D0")
         cx = width / 2.0
 
-        bw = 230.0 * scale
-        bh = 32.0 * scale
+        bw = 248.0 * scale
+        bh = 34.0 * scale
         bx = cx - bw / 2.0
         by = 8.0 * scale
-        r = 16.0 * scale
+        r = 17.0 * scale
 
         _draw_rounded_rect(ctx, bx, by, bw, bh, r)
         self.set_hex_color(ctx, date_color, alpha=0.20)
@@ -1274,8 +1274,8 @@ class LumieroTheme(ThemeBase):
         month_abbr = time.strftime("%b", time.localtime()).upper()
         txt = f"{time_data.day_str[:3].upper()} · {time_data.day} {month_abbr} {time_data.year}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
-        ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.95)
+        ctx.set_font_size(13.0 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.96)
         ext = ctx.text_extents(txt)
         tx = cx - ext.width / 2.0 - ext.x_bearing
         ty = by + bh / 2.0 + ext.height / 2.0
@@ -1529,9 +1529,9 @@ class LinesTwoTheme(ThemeBase):
         month_name = time.strftime("%B", time.localtime()).upper()
         txt = f"{time_data.day_str.upper()}   {time_data.day}   {month_name}   {time_data.year}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.88)
-        _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=2.5 * scale)
+        ctx.set_font_size(13.5 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
+        _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=2.0 * scale)
 
     def draw_visualizer(
         self,
@@ -1619,8 +1619,8 @@ class EnigmaTheme(ThemeBase):
 
         # Header
         ctx.select_font_face("Share Tech Mono", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(10.0 * scale)
-        self.set_hex_color(ctx, clock_color, alpha=0.60)
+        ctx.set_font_size(11.5 * scale)
+        self.set_hex_color(ctx, clock_color, alpha=0.82)
         _show_tracked_text(ctx, "LOCAL TIME", cx, 22.0 * scale, tracking=3.0 * scale)
 
         # Numerals
@@ -1988,8 +1988,8 @@ class LiquidGlassTheme(ThemeBase):
         date_color = cfg.get("date_color", "#D0D0D0")
         cx = width / 2.0
 
-        card_w = min(width - 30.0 * scale, 240.0 * scale)
-        card_h = 32.0 * scale
+        card_w = min(width - 20.0 * scale, 290.0 * scale)
+        card_h = 34.0 * scale
         card_x = cx - card_w / 2.0
         card_y = 10.0 * scale
         r = 12.0 * scale
@@ -2011,8 +2011,8 @@ class LiquidGlassTheme(ThemeBase):
         month_name = time.strftime("%B", time.localtime()).upper()
         txt = f"{time_data.day_str.upper()} · {time_data.day} {month_name} {time_data.year}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(11.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.92)
+        ctx.set_font_size(12.5 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.96)
         ext = ctx.text_extents(txt)
         tx = cx - ext.width / 2.0 - ext.x_bearing
         ty = card_y + card_h / 2.0 + ext.height / 2.0
@@ -2146,8 +2146,8 @@ class CircularOrbitTheme(ThemeBase):
         month_abbr = time.strftime("%b", time.localtime()).upper()
         txt = f"{month_abbr} {time_data.day}, {time_data.year}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.88)
+        ctx.set_font_size(13.0 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.94)
         _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=2.0 * scale)
 
     def draw_visualizer(
@@ -2255,9 +2255,9 @@ class EleganceThinTheme(ThemeBase):
         month_name = time.strftime("%B", time.localtime()).upper()
         txt = f"{time_data.day_str.upper()}   ·   {time_data.day} {month_name}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.85)
-        _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=5.0 * scale)
+        ctx.set_font_size(13.5 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.94)
+        _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=3.5 * scale)
 
     def draw_visualizer(
         self,
@@ -2522,8 +2522,8 @@ class AstroPosterTheme(ThemeBase):
         month_name = time.strftime("%B", time.localtime()).upper()
         txt = f"{time_data.day_str[:3].upper()}  /  {time_data.day} {month_name} {time_data.year}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.BOLD)
-        ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.90)
+        ctx.set_font_size(13.0 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
         ext = ctx.text_extents(txt)
         ctx.move_to(cx - ext.width / 2.0 - ext.x_bearing, 30.0 * scale)
         ctx.show_text(txt)
@@ -2638,11 +2638,11 @@ class NeumorphSoftTheme(ThemeBase):
         date_color = cfg.get("date_color", "#D0D0D0")
         cx = width / 2.0
 
-        bw = 230.0 * scale
-        bh = 32.0 * scale
+        bw = 260.0 * scale
+        bh = 34.0 * scale
         bx = cx - bw / 2.0
         by = 8.0 * scale
-        r = 16.0 * scale
+        r = 17.0 * scale
 
         # Recessed pill container
         _draw_rounded_rect(ctx, bx, by, bw, bh, r)
@@ -2655,8 +2655,8 @@ class NeumorphSoftTheme(ThemeBase):
         month_name = time.strftime("%B", time.localtime()).upper()
         txt = f"{time_data.day_str.upper()} · {time_data.day} {month_name}"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(11.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.90)
+        ctx.set_font_size(12.5 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.95)
         ext = ctx.text_extents(txt)
         tx = cx - ext.width / 2.0 - ext.x_bearing
         ty = by + bh / 2.0 + ext.height / 2.0
@@ -3184,9 +3184,9 @@ class ZenGardenTheme(ThemeBase):
         month_name = time.strftime("%B", time.localtime()).upper()
         txt = f"—   {time_data.day} {month_name} {time_data.year}   —"
         ctx.select_font_face("Montserrat", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
-        ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.85)
-        _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=2.0 * scale)
+        ctx.set_font_size(13.0 * scale)
+        self.set_hex_color(ctx, date_color, alpha=0.94)
+        _show_tracked_text(ctx, txt, cx, 30.0 * scale, tracking=1.8 * scale)
 
     def draw_visualizer(
         self,
@@ -3309,7 +3309,7 @@ class VectorTacticalTheme(ThemeBase):
         txt = f"GRID: 28.61N 77.20E // {time_data.day:02d}-{month_abbr}-{time_data.year} // TAC-1"
         ctx.select_font_face("Share Tech Mono", cairo.FontSlant.NORMAL, cairo.FontWeight.NORMAL)
         ctx.set_font_size(12.0 * scale)
-        self.set_hex_color(ctx, date_color, alpha=0.88)
+        self.set_hex_color(ctx, date_color, alpha=0.94)
         ext = ctx.text_extents(txt)
         tx = cx - ext.width / 2.0 - ext.x_bearing
         ctx.move_to(tx, 32.0 * scale)

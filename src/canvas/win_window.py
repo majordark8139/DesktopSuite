@@ -553,6 +553,7 @@ class WinDesktopCanvasWindow(QWidget):
             "visualizer_color": self.cfg.get("canvas.visualizer_color") or "#FFFFFF",
             "visualizer_intensity": float(self.cfg.get("canvas.visualizer_intensity") or 0.65),
             "background_opacity": float(self.cfg.get("canvas.background_opacity") or 0.0),
+            "text_shadow": bool(self.cfg.get("canvas.text_shadow", True)),
             "clock_enabled": bool(self.cfg.get("canvas.clock_enabled", True)),
             "date_enabled": bool(self.cfg.get("canvas.date_enabled", True)),
             "visualizer_enabled": bool(self.cfg.get("canvas.visualizer_enabled", True)),
@@ -595,6 +596,7 @@ class WinDesktopCanvasWindow(QWidget):
             cfg["clock_color"],
             cfg["date_color"],
             cfg["background_opacity"],
+            cfg["text_shadow"],
             cfg["clock_enabled"],
             cfg["date_enabled"],
             self._edit_mode,
@@ -615,6 +617,8 @@ class WinDesktopCanvasWindow(QWidget):
             self._static_ctx = self._static_surface.create_context()
 
         ctx = self._static_ctx
+        if hasattr(ctx, "set_text_shadow"):
+            ctx.set_text_shadow(cfg.get("text_shadow", True))
         ctx.set_operator(cairo.OPERATOR_OVER)
 
         if cfg["background_opacity"] > 0:

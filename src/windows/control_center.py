@@ -1121,6 +1121,15 @@ class ControlCenterWindow(QMainWindow):
         h_int.addWidget(self.lbl_int_val)
         v_sc.addLayout(h_int)
 
+        # Text Drop Shadow Toggle
+        self.chk_text_shadow = QCheckBox("Text Drop Shadow")
+        self.chk_text_shadow.setToolTip(
+            "Adds a subtle dark drop shadow behind clock and date text for legibility over bright video frames"
+        )
+        self.chk_text_shadow.setChecked(bool(self.cfg.get("canvas.text_shadow", True)))
+        self.chk_text_shadow.toggled.connect(lambda v: self._set_canvas_cfg("canvas.text_shadow", v))
+        v_sc.addWidget(self.chk_text_shadow)
+
         # Independent Scales Toggle
         self.chk_ind = QCheckBox("Independent Element Scaling")
         self.chk_ind.setChecked(bool(self.cfg.get("canvas.independent_scales", False)))

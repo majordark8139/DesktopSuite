@@ -63,6 +63,7 @@ class BundledFontRegistry:
         "anurati": "Anurati",
         "anurati-regular": "Anurati",
         "montserrat": "Montserrat",
+        "montserrat regular": "Montserrat",
         "montserrat light": "Montserrat",
         "montserrat bold": "Montserrat",
         "bebas neue": "Bebas Neue",
@@ -89,6 +90,7 @@ class BundledFontRegistry:
         "vt323": "VT323",
         "vt323-regular": "VT323",
         "cinzel": "Cinzel",
+        "cinzel-regular": "Cinzel",
         "cinzel-bold": "Cinzel",
         "comfortaa": "Comfortaa",
         "comfortaa-bold": "Comfortaa",
@@ -142,13 +144,18 @@ class BundledFontRegistry:
                     for suffix in (" regular", " bold", " light", " medium", " thin", " black"):
                         if clean_key.endswith(suffix):
                             base_key = clean_key[:-len(suffix)].strip()
-                            self.family_map.setdefault(base_key, fam)
-                            self.family_map.setdefault(base_key.replace(" ", ""), fam)
+                            if suffix in (" regular", " bold"):
+                                self.family_map[base_key] = fam
+                                self.family_map[base_key.replace(" ", "")] = fam
+                            else:
+                                self.family_map.setdefault(base_key, fam)
+                                self.family_map.setdefault(base_key.replace(" ", ""), fam)
 
                     # Record available weights
                     styles = db.styles(fam)
                     weights = [db.weight(fam, s) for s in styles if db.weight(fam, s) > 0]
-                    self.available_weights[fam] = sorted(set(weights))
+                    if weights:
+                        self.available_weights[fam] = sorted(set(weights))
 
                 # Map filename stem (e.g. "Wild Youth.otf" -> "wild youth", "wildyouth")
                 stem_raw = font_file.stem.lower()
@@ -202,8 +209,13 @@ class BundledFontRegistry:
         else:
             font.setStyle(QFont.StyleNormal)
 
-        # Map Cairo weight -> QFont weight (Qt scale: 50 = Normal, 75 = Bold)
-        target_qt_weight = QFont.Bold if cairo_weight == cairo.FontWeight.BOLD else QFont.Normal
+        # Map Cairo weight -> QFont weight (Qt scale: 25 = Light, 50 = Normal, 75 = Bold)
+        if cairo_weight == cairo.FontWeight.BOLD:
+            target_qt_weight = QFont.Bold
+        elif "light" in raw_key:
+            target_qt_weight = QFont.Light
+        else:
+            target_qt_weight = QFont.Normal
 
         # Synthesize closest weight if exact weight not bundled
         avail = self.available_weights.get(actual_family)
@@ -383,9 +395,14 @@ class SharedCairoQtSurface:
         self._buffer = None
         self.qimage = None
 
-    def create_context(self) -> Win7CairoContext:
+    def create_context(self, text_shadow: bool = True) -> Win7CairoContext:
         """Create a drop-in Win7CairoContext proxy operating on this surface."""
-        return Win7CairoContext(self.cairo_surface, self.qimage, self.font_registry)
+        return Win7CairoContext(
+            self.cairo_surface,
+            self.qimage,
+            self.font_registry,
+            text_shadow=text_shadow,
+        )
 
 
 class Win7CairoContext:
@@ -401,11 +418,13 @@ class Win7CairoContext:
         cairo_surface: cairo.ImageSurface,
         qimage: Any,
         font_registry: BundledFontRegistry,
+        text_shadow: bool = True,
     ) -> None:
         self._ctx = cairo.Context(cairo_surface)
         self._surface = cairo_surface
         self._qimage = qimage
         self._registry = font_registry
+        self._text_shadow = bool(text_shadow)
 
         self._font_family = "Sans"
         self._font_slant = cairo.FontSlant.NORMAL
@@ -429,6 +448,11 @@ class Win7CairoContext:
                 self._font_weight, self._font_size, self._last_rgba
             ) = self._state_stack.pop()
         self._ctx.restore()
+
+    # --- Readability Options ---
+    def set_text_shadow(self, enabled: bool) -> None:
+        """Enable or disable subtle drop shadows on foreground text."""
+        self._text_shadow = bool(enabled)
 
     # --- Source Color Tracking ---
     def set_source_rgb(self, r: float, g: float, b: float) -> None:
@@ -525,13 +549,24 @@ class Win7CairoContext:
 
             # Sync RGBA color
             r, g, b, a = self._last_rgba
-            painter.setPen(QColor.fromRgbF(
-                max(0.0, min(1.0, r)),
-                max(0.0, min(1.0, g)),
-                max(0.0, min(1.0, b)),
-                max(0.0, min(1.0, a)),
-            ))
+            r = max(0.0, min(1.0, r))
+            g = max(0.0, min(1.0, g))
+            b = max(0.0, min(1.0, b))
+            a = max(0.0, min(1.0, a))
             painter.setFont(qfont)
+
+            # Subtle dark drop shadow behind high-alpha light/colored text so strokes pop over video
+            if self._text_shadow and a >= 0.70 and max(r, g, b) >= 0.25:
+                dy = max(1.0, min(3.0, self._font_size * 0.045))
+                dx = max(0.8, min(2.2, self._font_size * 0.032))
+                for sx, sy, s_alpha in (
+                    (0.0, dy * 1.15, min(1.0, 0.36 * a)),
+                    (dx, dy, min(1.0, 0.56 * a)),
+                ):
+                    painter.setPen(QColor.fromRgbF(0.0, 0.0, 0.0, s_alpha))
+                    painter.drawText(QPointF(cx + sx, cy + sy), text)
+
+            painter.setPen(QColor.fromRgbF(r, g, b, a))
             painter.drawText(QPointF(cx, cy), text)
 
             x_adv = fm.horizontalAdvance(text) if hasattr(fm, "horizontalAdvance") else fm.width(text)
