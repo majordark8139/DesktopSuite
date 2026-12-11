@@ -12,6 +12,8 @@ jobs:
   test-linux:
     name: Linux Verification & Test Suite
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -29,6 +31,8 @@ jobs:
   build-windows:
     name: Compile Windows Portable Executable
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
