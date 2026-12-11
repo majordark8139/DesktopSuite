@@ -7,30 +7,33 @@ Native, hardware-accelerated desktop widget and live wallpaper engine for Window
 ## 🌟 Highlights & Windows Architecture
 
 1. **Live Video Wallpaper via WorkerW**:
-   - Embeds `mpv` directly into Windows Explorer's desktop background using the `WorkerW` / `Progman` message (`0x052C`) trick.
+   - Embeds `mpv` directly into Windows Explorer's desktop background (`WorkerW` / `Progman` `0x052C` hierarchy).
    - Unlike Linux XFCE, **your desktop icons remain 100% visible and interactive on top of the live wallpaper**.
-   - Hardware-accelerated decoding using DirectX / DXVA2 (`--vo=gpu --hwdec=dxva2-copy`) on Intel HD Graphics (Haswell i3 HD 4400) and dedicated GPUs for near 0% CPU consumption.
+   - Hardware-friendly video output backends with automatic fallback (`gpu-angle`, `direct3d`, `gpu-gl-win` on Windows 7 SP1 to avoid `gpu-d3d11` white-screen issues; `gpu-d3d11` first on Windows 8+/10/11) and safe process cleanup (`--kill-wallpaper` / emergency Kill button).
 
-2. **Hardware-Composited Desktop HUD Canvas**:
-   - All 26 vector Cairo themes run natively with per-pixel alpha transparency via PyQt5 composited transparent overlay.
-   - Normal mode is click-through (`Qt.WA_TransparentForMouseEvents`), allowing interaction with desktop icons and apps underneath.
-   - Edit mode enables interactive drag-and-drop bounding box repositioning with atomic persistence.
+2. **Hardware-Composited Desktop HUD Canvas & FreeType Typography**:
+   - All 26 vector Cairo themes run with per-pixel alpha transparency via a zero-copy PyQt5 + Cairo shared surface (`SharedCairoQtSurface`).
+   - Built-in Qt FreeType font engine renders bundled static TrueType/OpenType fonts cleanly on Windows 7 SP1 with an optional **Text Drop Shadow** toggle for readability over bright video frames.
+   - Normal mode is click-through (`Qt.WA_TransparentForMouseEvents`), allowing normal interaction with desktop icons underneath; Edit mode enables drag-and-drop repositioning with atomic persistence.
+   - Aero Peek & Show Desktop resilient Z-order anchoring.
 
 3. **WASAPI Loopback Audio Visualizer**:
-   - Captures real-time system audio (Spotify, YouTube, media players, games) via native Windows WASAPI loopback without requiring virtual audio cables.
-   - 27-bar symmetric spectrum with logarithmic frequency binning and Hanning window FFT math.
+   - Captures real-time system audio (Spotify, YouTube, media players, games) via native Windows WASAPI loopback without virtual audio cables.
+   - Symmetric spectrum visualizer with logarithmic frequency binning and Hanning-window FFT math.
 
-4. **PyQt5 Control Center GUI**:
-   - Full dark Catppuccin-styled settings studio with decoupled RGB color pickers, volume/speed tuning, and theme selectors.
+4. **PyQt5 Control Center & Notification Tray**:
+   - Catppuccin-styled 3-tab settings studio (`Live Wallpaper`, `Clock & Canvas`, `App Settings`).
+   - Decoupled RGB color pickers, volume/speed/FPS tuning, Focus/Maximized auto-pause, `Launch DesktopSuite on Windows Login` (Registry `Run` key), global toggle & quit hotkeys, tray icon controls, and `Open Logs Folder` diagnostics (`logs/`).
 
 ---
 
 ## 🚀 Quick Start on Windows
 
 ### Option 1: Standalone Portable Binary (Recommended)
-1. Download `DesktopSuite-Windows-Portable.zip` from [GitHub Actions Builds](https://github.com/majordark8139/DesktopSuite/actions) or Releases.
+1. Download `DesktopSuite-Windows-Portable.zip` from [GitHub Releases](https://github.com/majordark8139/DesktopSuite/releases) (e.g. `v0.1`) or [GitHub Actions Builds](https://github.com/majordark8139/DesktopSuite/actions).
 2. Extract the archive anywhere on your machine.
-3. Run `DesktopSuite.exe` (or `Launch_DesktopSuite.bat` for automatic first-launch dependency resolution).
+3. Run `DesktopSuite.exe` (or `Launch_DesktopSuite.bat` if you need first-launch VC++ runtime check).
+4. In **Live Wallpaper**, click **Browse...** to pick any `.mp4`, `.mkv`, `.webm`, `.mov`, or `.avi` file and press **Start**.
 
 > [!NOTE]
 > **Windows 7 Out-of-the-Box Compatibility:**

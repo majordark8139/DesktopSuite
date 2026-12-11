@@ -1,9 +1,10 @@
 # DesktopSuite
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release: v0.1](https://img.shields.io/badge/Release-v0.1-blue.svg)](https://github.com/majordark8139/DesktopSuite/releases/tag/v0.1)
 [![Python: 3.8+](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://python.org)
 [![Platform: Linux & Windows](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%207%2B-brightgreen.svg)]()
-[![Build & Package](https://github.com/majordark8139/desktopsuite/actions/workflows/build.yml/badge.svg)](https://github.com/majordark8139/desktopsuite/actions/workflows/build.yml)
+[![Build & Package](https://github.com/majordark8139/DesktopSuite/actions/workflows/build.yml/badge.svg)](https://github.com/majordark8139/DesktopSuite/actions/workflows/build.yml)
 
 > **DesktopSuite** is an elegant, modular Desktop Widget & Live Wallpaper Engine for Linux and Windows. Featuring 26 iconic community-inspired Rainmeter themes, independent component drag-and-scale mechanics, decoupled RGB color customizers, real-time audio visualization, and a seamless video wallpaper engine.
 
@@ -32,8 +33,8 @@
 
 ### 🖥️ Compatibility & Target Environment
 * **Linux:** Linux Mint 21.3 ("Virginia") XFCE Edition (amd64, X11) using GTK 3, Cairo, `xwinwrap`, and `mpv`.
-* **Windows (7 / 8 / 10 / 11):** Native Win32 Layered Windows with DWM Aero transparency, WorkerW live wallpaper embedding, and WASAPI audio loopback. See [README_WINDOWS.md](README_WINDOWS.md) for Windows details.
-* **Portable Builds:** Standalone compiled Windows binaries are automatically packaged on every commit via [GitHub Actions Workflows](https://github.com/majordark8139/desktopsuite/actions).
+* **Windows (7 SP1 / 8.1 / 10 / 11):** Native Win32 layered transparent canvas (`Qt FreeType` + Cairo), `WorkerW` live wallpaper embedding, WASAPI loopback audio visualizer, and notification tray integration. See [README_WINDOWS.md](README_WINDOWS.md) for Windows setup and diagnostics details.
+* **Portable Windows Release (`v0.1`):** Download `DesktopSuite-Windows-Portable.zip` directly from [GitHub Releases](https://github.com/majordark8139/DesktopSuite/releases) or [GitHub Actions Builds](https://github.com/majordark8139/DesktopSuite/actions).
 
 ---
 ## 🛠️ Core Features (By Studio Tab)
@@ -46,19 +47,19 @@
   - Playback speed multiplier slider (0.25x to 2.0x).
   - Instant one-click `Mute Audio` toggle.
 - **Window & Power Management**:
-  - Screen Fit modes: `Fill (Zoom)`, `Fit (Letterbox)`, and `Stretch`.
-  - Smart Auto-Pause triggers: Automatically pauses wallpaper playback when application windows are maximized or fullscreen to preserve GPU bandwidth.
-  - FPS Limiter: Option to cap playback at 30 FPS, 24 FPS, or run at native video framerates.
-- **Desktop & Keyboard Shortcuts**:
-  - In-GUI XFCE keyboard shortcut manager to bind wallpaper toggling to any key combination (default `<Super>w`).
-  - Native autostart on user login toggle.
+  - Screen Fit modes: `Fill (Zoom / Crop)`, `Fit (Letterbox)`, and `Stretch`.
+  - Smart Auto-Pause triggers: Automatically pauses wallpaper playback when any window has focus (`Focus`) or when a window is maximized/fullscreen (`Maximized Only`).
+  - FPS Limiter: Option to cap playback at `30 FPS`, `24 FPS`, or run at native video framerates (applied on start/restart).
+- **Desktop, Shortcuts & Autostart**:
+  - Keyboard shortcut binding (`<Super>w` on Linux XFCE; system-wide `RegisterHotKey` presets on Windows).
+  - Native autostart on login (`~/.config/autostart/` on Linux; `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
 
 ### 2. Clock & Canvas HUD Studio
-- **26 Community Master Themes**: Built-in typography and widget presets ranging from Swiss minimalism to retro 8-bit arcade and cyberpunk aesthetics.
+- **26 Community Master Themes**: Built-in typography and widget presets with bundled static TrueType/OpenType fonts, ranging from Swiss minimalism to retro 8-bit arcade and cyberpunk aesthetics.
 - **Decoupled Component Hierarchy**:
   - Independent visibility toggles for Clock, Date, and Visualizer.
   - Decoupled Native RGB Color Pickers for Clock, Date, and Visualizer with instant live Cairo canvas redraw.
-  - Background Opacity slider (0% transparent to 100% black).
+  - Background Opacity slider (0% transparent to 100% black) and a `Text Drop Shadow` toggle (Windows) for clean legibility over bright wallpapers.
 - **Proportional & Independent Scaling**:
   - Master Canvas Scale slider (0.5x to 2.5x).
   - Independent Component Scaling switches with dedicated sliders for Clock Scale (0.4x to 3.0x), Date Scale (0.4x to 3.0x), and Visualizer Scale (0.4x to 3.0x).
@@ -66,7 +67,11 @@
 - **Interactive Drag-and-Drop Canvas Layout**:
   - Unlockable Edit/Drag Mode displaying bounding boxes and corner anchor nodes.
   - Components can be repositioned independently anywhere across single or multi-monitor workspaces.
-  - Atomic coordinate persistence flushed directly to `~/.config/desktop-suite/config.json`.
+  - Atomic coordinate persistence flushed directly to `config.json` (`~/.config/desktop-suite/config.json` on Linux, `%APPDATA%\desktop-suite\config.json` on Windows).
+
+### 3. Notification Tray & App Controls (Windows)
+- **Tray Behavior**: `Close (X) hides to tray`, `Minimize (_) hides to tray`, and `Start minimized in notification tray` options with right-click quick controls (Open Control Center, Pause/Resume, Restart, Toggle Drag Mode, Exit).
+- **Global Quit Hotkey & Logs**: System-wide Quit shortcut and quick `Open Logs Folder` diagnostics button (`logs/` beside `DesktopSuite.exe`).
 
 ---
 
@@ -137,7 +142,7 @@
 | **Zen Garden** | Serene circular proportions flanked by pebble rings and water ripple waves | Comfortaa |
 | **Vector Tactical** | Military HUD stencil digits flanked by crosshairs and targeting reticles | Orbitron |
 | **Elegance Two-Tone** | Ultra-tall hairline condensed numerals with decoupled hour/minute weights | Bebas Neue |
-| **Elegance 2** | Hairline ultra-thin geometric numerals with extra-wide tracked subtext | Montserrat Light |
+| **Elegance 2** | Clean geometric numerals with extra-wide tracked date subtext | Montserrat |
 | **Lumiero Capsule** | Clean numerals with frosted rounded pill date badge and symmetrical bars | Bebas Neue & Montserrat |
 | **Lines 2.0** | Numerals with twin baseline rules extending across screen and hairline bars | Montserrat Bold |
 | **Dot Matrix LED** | Digital vacuum fluorescent VFD style with fading dot matrix columns | VT323 |
@@ -154,14 +159,18 @@
 
 ## 🚀 Quick Start & Installation
 
-### 1. Prerequisites (Ubuntu / Debian / Linux Mint)
+### Option 1: Portable Windows Build (Recommended for Windows 7–11)
+Download `DesktopSuite-Windows-Portable.zip` from [GitHub Releases](https://github.com/majordark8139/DesktopSuite/releases/tag/v0.1), extract it anywhere, and launch `DesktopSuite.exe` (or `Launch_DesktopSuite.bat`). See [README_WINDOWS.md](README_WINDOWS.md) for Windows-specific instructions.
+
+### Option 2: Install on Linux (Ubuntu / Debian / Linux Mint)
+#### 1. Prerequisites
 ```bash
 sudo apt update
 sudo apt install -y python3 python3-pip python3-gi python3-cairo python3-numpy \
                     gir1.2-gtk-3.0 mpv libfontconfig1 fontconfig
 ```
 
-### 2. Install DesktopSuite
+#### 2. Install DesktopSuite
 Clone the repository and run the native installer:
 ```bash
 git clone https://github.com/majordark8139/DesktopSuite.git
