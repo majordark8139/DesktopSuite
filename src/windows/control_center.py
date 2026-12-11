@@ -221,12 +221,71 @@ QLabel[role="value-badge"] {
 """
 
 
+WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WIN_RUN_VALUE = "DesktopSuite"
+
+
 def get_windows_startup_dir() -> Path:
     """Return the Windows user startup directory."""
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     return Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+def configure_windows_autostart(
+    enabled: bool,
+    winreg_mod: Any = None,
+    startup_dir: Optional[Path] = None,
+    command: Optional[str] = None,
+) -> bool:
+    """
+    Configure Windows login autostart via HKCU\\...\\Run (REG_SZ) instead of
+    dropping a WScript.Shell .vbs file into Startup, and remove any legacy .vbs.
+    """
+    legacy_vbs = (startup_dir or get_windows_startup_dir()) / "DesktopSuite.vbs"
+    try:
+        if legacy_vbs.is_file():
+            legacy_vbs.unlink()
+            log.info("Removed legacy startup script: %s", legacy_vbs)
+    except Exception as exc:
+        log.warning("Failed to remove legacy startup script %s: %s", legacy_vbs, exc)
+
+    if winreg_mod is None:
+        if sys.platform != "win32":
+            return False
+        import winreg as winreg_mod  # type: ignore[no-redef]
+
+    if command is None:
+        if getattr(sys, "frozen", False):
+            command = f'"{sys.executable}" --daemon'
+        else:
+            main_py = Path(__file__).resolve().parent.parent / "main.py"
+            command = f'"{sys.executable}" "{main_py}" --daemon'
+
+    try:
+        key = winreg_mod.CreateKeyEx(
+            winreg_mod.HKEY_CURRENT_USER,
+            WIN_RUN_KEY,
+            0,
+            winreg_mod.KEY_SET_VALUE,
+        )
+        try:
+            if enabled:
+                winreg_mod.SetValueEx(key, WIN_RUN_VALUE, 0, winreg_mod.REG_SZ, command)
+                log.info("Enabled HKCU Run autostart: %s = %s", WIN_RUN_VALUE, command)
+            else:
+                try:
+                    winreg_mod.DeleteValue(key, WIN_RUN_VALUE)
+                    log.info("Removed HKCU Run autostart value: %s", WIN_RUN_VALUE)
+                except FileNotFoundError:
+                    pass
+        finally:
+            winreg_mod.CloseKey(key)
+        return True
+    except Exception as exc:
+        log.warning("Failed to update HKCU Run autostart (enabled=%s): %s", enabled, exc)
+        return False
 
 
 class ControlCenterWindow(QMainWindow):
@@ -1465,25 +1524,7 @@ class ControlCenterWindow(QMainWindow):
         log.info("UI Change: wallpaper.autostart=%s", enabled)
         self.cfg.set("wallpaper.autostart", enabled)
         self.cfg.save()
-        startup_dir = get_windows_startup_dir()
-        vbs_shortcut = startup_dir / "DesktopSuite.vbs"
-        if enabled:
-            try:
-                startup_dir.mkdir(parents=True, exist_ok=True)
-                exe_path = sys.executable if getattr(sys, "frozen", False) else str(Path(__file__).resolve().parent.parent / "main.py")
-                cmd = f'"{exe_path}" --daemon'
-                vbs_content = f'Set WshShell = CreateObject("WScript.Shell")\nWshShell.Run "{cmd}", 0, False\n'
-                vbs_shortcut.write_text(vbs_content, encoding="utf-8")
-                log.info("Created Windows startup shortcut at: %s", vbs_shortcut)
-            except Exception as exc:
-                log.warning("Failed to create startup shortcut: %s", exc)
-        else:
-            try:
-                if vbs_shortcut.is_file():
-                    vbs_shortcut.unlink()
-                    log.info("Removed Windows startup shortcut: %s", vbs_shortcut)
-            except Exception as exc:
-                log.warning("Failed to remove startup shortcut: %s", exc)
+        configure_windows_autostart(enabled)
 
     def _on_theme_changed(self, name: str) -> None:
         log.info("UI Change: canvas.active_theme=%r", name)

@@ -145,6 +145,72 @@ class TestWinWallpaperEngineCommands(unittest.TestCase):
         self.assertTrue(new_ex & win_engine.WS_EX_NOPARENTNOTIFY)
         self.assertFalse(new_ex & win_engine.WS_EX_APPWINDOW)
 
+    def test_start_terminates_timed_out_mpv_processes(self):
+        import subprocess
+        from src.wallpaper import win_engine
+
+        spawned = []
+
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.killed = False
+                self.waits = 0
+
+            def poll(self):
+                return -9 if self.killed else None
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if not self.killed:
+                    raise subprocess.TimeoutExpired(cmd="mpv", timeout=timeout or 0.4)
+                return -9
+
+            def kill(self):
+                self.killed = True
+
+        def _fake_popen(*_args, **_kwargs):
+            p = _FakeProc(1000 + len(spawned))
+            spawned.append(p)
+            return p
+
+        fake_clock = [0.0]
+
+        def _fake_time():
+            fake_clock[0] += 2.6
+            return fake_clock[0]
+
+        fake_user32 = mock.MagicMock()
+        fake_user32.GetSystemMetrics.side_effect = [1366, 768]
+        fake_user32.IsWindow.return_value = 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = Path(tmp) / "demo.mp4"
+            vid.write_bytes(b"0")
+            with mock.patch("src.wallpaper.win_engine.get_log_dir", return_value=Path(tmp)):
+                eng = win_engine.WinWallpaperEngine()
+
+            fake_sys = mock.MagicMock(wraps=sys)
+            fake_sys.platform = "win32"
+
+            with (
+                mock.patch.object(win_engine, "sys", fake_sys),
+                mock.patch.object(win_engine, "user32", fake_user32, create=True),
+                mock.patch.object(eng, "find_mpv", return_value="mpv.exe"),
+                mock.patch.object(eng, "ensure_workerw", return_value=0x1234),
+                mock.patch.object(eng, "_find_mpv_window", return_value=0),
+                mock.patch.object(eng, "refresh_desktop_wallpaper"),
+                mock.patch("src.wallpaper.win_engine.subprocess.Popen", side_effect=_fake_popen),
+                mock.patch("src.wallpaper.win_engine.time.time", side_effect=_fake_time),
+                mock.patch("src.wallpaper.win_engine.time.sleep"),
+            ):
+                ok = eng.start(str(vid))
+
+        self.assertFalse(ok)
+        self.assertEqual(len(spawned), 4)
+        self.assertTrue(all(p.killed for p in spawned), "All timed-out mpv processes must be killed")
+        self.assertIsNone(eng._proc)
+
 
 try:
     import cairo as _cairo  # noqa: F401
@@ -293,6 +359,65 @@ class TestWinDesktopCanvasZOrderHelpers(unittest.TestCase):
             if not win._allow_close:
                 win.force_close()
             app.processEvents()
+
+    @unittest.skipUnless(_HAS_CANVAS_STACK, "Requires PyQt5 + cairo + numpy")
+    def test_configure_windows_autostart_uses_hkcu_run_and_cleans_vbs(self):
+        from src.windows.control_center import (
+            WIN_RUN_KEY,
+            WIN_RUN_VALUE,
+            configure_windows_autostart,
+        )
+
+        class _FakeWinreg:
+            HKEY_CURRENT_USER = object()
+            KEY_SET_VALUE = 0x0002
+            REG_SZ = 1
+
+            def __init__(self) -> None:
+                self.values: dict[tuple[str, str], tuple[int, str]] = {}
+                self.closed = 0
+
+            def CreateKeyEx(self, _root, sub_key, _reserved, _access):
+                return sub_key
+
+            def SetValueEx(self, key, value_name, _reserved, reg_type, data):
+                self.values[(key, value_name)] = (reg_type, data)
+
+            def DeleteValue(self, key, value_name):
+                if (key, value_name) not in self.values:
+                    raise FileNotFoundError(value_name)
+                del self.values[(key, value_name)]
+
+            def CloseKey(self, _key):
+                self.closed += 1
+
+        fake_reg = _FakeWinreg()
+        with tempfile.TemporaryDirectory() as tmp:
+            startup_dir = Path(tmp)
+            legacy_vbs = startup_dir / "DesktopSuite.vbs"
+            legacy_vbs.write_text("legacy", encoding="utf-8")
+
+            ok_on = configure_windows_autostart(
+                True,
+                winreg_mod=fake_reg,
+                startup_dir=startup_dir,
+                command='"C:\\Apps\\DesktopSuite.exe" --daemon',
+            )
+            self.assertTrue(ok_on)
+            self.assertFalse(legacy_vbs.exists(), "Legacy .vbs script must be removed")
+            self.assertEqual(
+                fake_reg.values[(WIN_RUN_KEY, WIN_RUN_VALUE)],
+                (_FakeWinreg.REG_SZ, '"C:\\Apps\\DesktopSuite.exe" --daemon'),
+            )
+
+            ok_off = configure_windows_autostart(
+                False,
+                winreg_mod=fake_reg,
+                startup_dir=startup_dir,
+            )
+            self.assertTrue(ok_off)
+            self.assertNotIn((WIN_RUN_KEY, WIN_RUN_VALUE), fake_reg.values)
+            self.assertEqual(fake_reg.closed, 2)
 
 
 if __name__ == "__main__":

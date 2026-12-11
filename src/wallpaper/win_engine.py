@@ -944,14 +944,14 @@ class WinWallpaperEngine:
 
             log.info("Spawned mpv PID=%d (backend=%s, title=%r)", self._proc.pid, backend, mpv_title)
 
-            # Poll fast (10ms) for mpv top-level window creation (up to 3.0 seconds)
-            mpv_hwnd = None
+            # Poll fast (10ms) for mpv top-level window creation (up to 5.0 seconds for cold/AV-scanned startup)
+            mpv_hwnd = 0
             start_poll = time.time()
-            while time.time() - start_poll < 3.0:
+            while time.time() - start_poll < 5.0:
                 if self._proc.poll() is not None:
                     break
-                found = user32.FindWindowW(None, mpv_title)
-                if found and user32.IsWindow(found):
+                found = self._find_mpv_window(self._proc.pid, mpv_title)
+                if found:
                     mpv_hwnd = found
                     break
                 time.sleep(0.01)
@@ -1006,15 +1006,11 @@ class WinWallpaperEngine:
                             mpv_tail = read_log_tail(self.log_path, max_lines=50)
                             log.warning("mpv stderr (%s) after %s:\n%s", self.stderr_log_path, backend, stderr_tail)
                             log.warning("mpv log tail (%s) after %s:\n%s", self.log_path, backend, mpv_tail)
-                            try:
-                                self._ipc.send_command(["quit"])
-                                self._proc.wait(timeout=0.3)
-                            except Exception:
-                                try:
-                                    self._proc.kill()
-                                except Exception:
-                                    pass
+                            self._terminate_proc(self._proc, self._ipc)
                             self._proc = None
+                            self._ipc = None
+                            if user32.IsWindow(mpv_hwnd):
+                                user32.DestroyWindow(mpv_hwnd)
                             continue
                         # Reduce runtime verbosity once GPU pipeline is confirmed healthy
                         self._ipc.send_command(["set_property", "msg-level", "all=warn,vo=v,hwdec=v"])
@@ -1077,9 +1073,13 @@ class WinWallpaperEngine:
                 except Exception as exc:
                     log.exception("Failed to reparent mpv window: %s", exc)
 
-            # Process exited or failed window creation
-            rc = self._proc.poll()
+            # Process exited or failed window creation/reparenting — terminate before next backend
+            proc_before = self._proc
+            rc = self._terminate_proc(proc_before, self._ipc)
             self._proc = None
+            self._ipc = None
+            if mpv_hwnd and user32.IsWindow(mpv_hwnd):
+                user32.DestroyWindow(mpv_hwnd)
             self._destroy_mpv_window()
 
             stderr_tail = read_log_tail(self.stderr_log_path, max_lines=40)
@@ -1253,6 +1253,73 @@ class WinWallpaperEngine:
 
         threading.Thread(target=_probe, daemon=True, name="mpv-health-probe").start()
 
+    @staticmethod
+    def _find_mpv_window(pid: int, mpv_title: str) -> int:
+        """Locate mpv's top-level window by exact title, falling back to PID + class 'mpv'."""
+        if sys.platform != "win32":
+            return 0
+        found = user32.FindWindowW(None, mpv_title)
+        if found and user32.IsWindow(found):
+            return int(found)
+        if WNDENUMPROC is None:
+            return 0
+
+        matched = 0
+
+        def _enum_cb(hwnd, _lparam):
+            nonlocal matched
+            win_pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if win_pid.value != pid:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value != "mpv":
+                return True
+            title_buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title_buf, 256)
+            if title_buf.value in (mpv_title, "mpv"):
+                matched = int(hwnd)
+                return False
+            return True
+
+        try:
+            cb = WNDENUMPROC(_enum_cb)
+            user32.EnumWindows(cb, 0)
+        except Exception:
+            pass
+        return matched
+
+    @staticmethod
+    def _terminate_proc(
+        proc: Optional[subprocess.Popen],
+        ipc: Optional[WinMpvIPC] = None,
+    ) -> Optional[int]:
+        """Gracefully quit an mpv subprocess via IPC, force-killing if it stays alive."""
+        if proc is None:
+            return None
+        pid = getattr(proc, "pid", None)
+        rc = proc.poll()
+        if rc is None:
+            if ipc is not None:
+                try:
+                    ipc.send_command(["quit"])
+                except Exception:
+                    pass
+            try:
+                rc = proc.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                log.info("mpv PID=%s did not quit cleanly via IPC; force-killing", pid)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    rc = proc.poll()
+        return rc
+
     def _destroy_mpv_window(self) -> None:
         if sys.platform == "win32" and self.mpv_hwnd and user32.IsWindow(self.mpv_hwnd):
             user32.DestroyWindow(self.mpv_hwnd)
@@ -1273,19 +1340,7 @@ class WinWallpaperEngine:
 
         if self._proc is not None:
             pid = self._proc.pid
-            rc = self._proc.poll()
-            if rc is None:
-                if self._ipc:
-                    self._ipc.send_command(["quit"])
-                try:
-                    rc = self._proc.wait(timeout=0.4)
-                except subprocess.TimeoutExpired:
-                    log.info("mpv PID=%d did not quit cleanly via IPC; force-killing", pid)
-                    self._proc.kill()
-                    try:
-                        rc = self._proc.wait(timeout=1.0)
-                    except subprocess.TimeoutExpired:
-                        pass
+            rc = self._terminate_proc(self._proc, self._ipc)
             log.info("mpv PID=%d stopped (exit_code=%s)", pid, rc)
             self._proc = None
 
