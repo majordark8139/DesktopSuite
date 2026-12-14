@@ -1276,21 +1276,16 @@ class ControlCenterWindow(QMainWindow):
         h_dmask.addWidget(self.lbl_depth_mask, 1)
         v_depth.addLayout(h_dmask)
 
-        h_depth_btns = QHBoxLayout()
-        h_depth_btns.setSpacing(8)
-
         self.btn_depth_gen = QPushButton("✨  Generate Depth Map")
         self.btn_depth_gen.setMinimumWidth(0)
         self._apply_depth_gen_btn_style(running=False)
         self.btn_depth_gen.clicked.connect(self._on_generate_depth_clicked)
+        v_depth.addWidget(self.btn_depth_gen)
 
         self.btn_depth_import = QPushButton("Import Custom Mask / Depth Map...")
         self.btn_depth_import.setMinimumWidth(0)
         self.btn_depth_import.clicked.connect(self._on_import_depth_mask)
-
-        h_depth_btns.addWidget(self.btn_depth_gen, 1)
-        h_depth_btns.addWidget(self.btn_depth_import, 1)
-        v_depth.addLayout(h_depth_btns)
+        v_depth.addWidget(self.btn_depth_import)
 
         self.lbl_depth_status = QLabel("Ready — generate from active wallpaper or import any PNG mask.")
         self.lbl_depth_status.setWordWrap(True)

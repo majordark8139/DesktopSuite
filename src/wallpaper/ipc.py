@@ -291,7 +291,7 @@ class MpvIPC:
                 f"expected one of {sorted(_VALID_SCREENSHOT_MODES)}"
             )
 
-        dest = Path(os.path.abspath(os.fspath(path)))
+        dest = Path(os.fspath(path)).resolve()
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
