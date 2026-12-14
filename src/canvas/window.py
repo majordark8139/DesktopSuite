@@ -56,11 +56,11 @@ import ctypes.util
 import cairo
 import numpy as np
 
+from src.canvas.depth_mask import DepthMaskManager
 from src.core.fonts import register_bundled_fonts
 register_bundled_fonts()
 
 log = logging.getLogger(__name__)
-
 
 def _raise_x11_window(xid: int) -> bool:
     """Raise the window to the top of its current stack layer in X11."""
@@ -84,7 +84,6 @@ def _raise_x11_window(xid: int) -> bool:
         log.debug("XRaiseWindow failed for xid %s: %s", xid, exc)
         return False
 
-
 # Frame period for the visualizer animation loop (~30 FPS).
 _ANIM_INTERVAL_MS: int = 33
 
@@ -92,7 +91,6 @@ _ANIM_INTERVAL_MS: int = 33
 _ATTACK_COEFF: float = 0.46    # reference: += (target - current) * 0.46
 _DECAY_COEFF:  float = 0.83    # reference: current * 0.83
 _DECAY_FLOOR:  float = 0.25    # reference: - 0.25
-
 
 class DesktopCanvasWindow(Gtk.Window):
     """
@@ -127,6 +125,9 @@ class DesktopCanvasWindow(Gtk.Window):
 
         # Canvas config shortcut.
         self._ccfg: dict = self._cfg.get("canvas") or {}
+
+        # Depth effect mask manager (stride-safe FORMAT_A8 + DEST_OUT).
+        self._depth_mask = DepthMaskManager()
 
         # Time snapshot updated by the 1 Hz timer.
         from src.themes.base import TimeData
@@ -282,7 +283,8 @@ class DesktopCanvasWindow(Gtk.Window):
         3. draw_clock (if enabled).
         4. draw_date (if enabled).
         5. draw_visualizer (if enabled and audio running).
-        6. draw_overlay (bounding boxes when in edit mode).
+        6. Depth Effect mask (OPERATOR_DEST_OUT with drag-preview alpha).
+        7. draw_overlay (edit bounding boxes & handles — drawn AFTER DEST_OUT).
         """
         alloc = widget.get_allocation()
         w, h  = alloc.width, alloc.height
@@ -361,7 +363,12 @@ class DesktopCanvasWindow(Gtk.Window):
             # Update bounding box so DragController hit-testing is accurate.
             self._drag.update_bbox("visualizer", float(vis_w), float(vis_h))
 
-        # 6 — Edit-mode overlay.
+        # 6 — Depth Effect foreground mask (OPERATOR_DEST_OUT).
+        # Softens to ~0.40 alpha while dragging so hidden widgets stay legible.
+        if self._depth_mask.sync_from_config(ccfg, w, h):
+            self._depth_mask.apply(ctx, is_dragging=self._drag.is_dragging())
+
+        # 7 — Edit-mode overlay (painted AFTER DEST_OUT so handles never disappear).
         self._drag.draw_overlay(ctx)
 
     # ------------------------------------------------------------------
@@ -394,6 +401,7 @@ class DesktopCanvasWindow(Gtk.Window):
     def reload_config(self) -> None:
         """Re-read the canvas section from ConfigManager after a settings change."""
         self._ccfg = self._cfg.get("canvas") or {}
+        self._depth_mask.invalidate()
         if self._theme:
             self._theme.invalidate()
         self._darea.queue_draw()
@@ -465,7 +473,6 @@ class DesktopCanvasWindow(Gtk.Window):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"DesktopCanvasWindow(theme={self._theme!r})"
-
 
 # ---------------------------------------------------------------------------
 # Self-test block

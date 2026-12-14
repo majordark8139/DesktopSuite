@@ -142,6 +142,14 @@ DEFAULTS: dict[str, Any] = {
 
         # Audio visualizer intensity multiplier (0.1 to 2.0).
         "visualizer_intensity": 0.65,
+
+        # Depth effect (iOS/Android-style foreground occlusion via Cairo DEST_OUT).
+        "depth_enabled": False,
+        "depth_mask_path": "",
+        "depth_cutoff": 128,
+        "depth_feather": 8,
+        "depth_strength": 1.0,
+        "depth_invert": False,
     },
 
     # ------------------------------------------------------------------ #
@@ -177,7 +185,6 @@ DEFAULTS: dict[str, Any] = {
         "quit_shortcut": "Disabled",
     },
 }
-
 
 # ---------------------------------------------------------------------------
 # ConfigManager
@@ -353,7 +360,6 @@ class ConfigManager:
                 pass
             raise
 
-
 # ---------------------------------------------------------------------------
 # Utility
 # ---------------------------------------------------------------------------
@@ -376,7 +382,6 @@ def _deep_merge(base: dict, override: dict) -> None:
             _deep_merge(base[key], value)
         else:
             base[key] = value
-
 
 # ---------------------------------------------------------------------------
 # Quick self-test

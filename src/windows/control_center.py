@@ -3,7 +3,8 @@ src.windows.control_center
 ==========================
 Comprehensive PyQt5 Control Center GUI for DesktopSuite on Windows.
 Replicates the full feature set and dark Catppuccin theme styling of the Linux GUI.
-Includes global Windows hotkey integration (RegisterHotKey / WM_HOTKEY) for live wallpaper toggling/killing.
+Includes global Windows hotkey integration (RegisterHotKey / WM_HOTKEY) for live wallpaper toggling/killing,
+plus Depth Effect (iOS-style foreground occlusion) controls and on-demand ML depth map generation.
 """
 
 from __future__ import annotations
@@ -19,14 +20,28 @@ from typing import Any, Optional
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QStackedWidget, QButtonGroup, QGroupBox, QPushButton, QLabel, QSlider,
-    QCheckBox, QComboBox, QFileDialog, QColorDialog, QScrollArea, QFrame, QSizePolicy
+    QCheckBox, QComboBox, QFileDialog, QColorDialog, QMessageBox,
+    QScrollArea, QFrame, QSizePolicy,
 )
-from PyQt5.QtCore import Qt, QEvent, QTimer
+from PyQt5.QtCore import Qt, QEvent, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QIcon, QPixmap, QPalette
 
 from src.core.diagnostics import get_log_dir, get_rate_limiter
+from src.wallpaper.depth_generator import (
+    DEFAULT_MODEL_FILENAME,
+    DEPTH_BIN_DIR,
+    DEPTH_MODELS_DIR,
+    DepthCancelledError,
+    DepthGenerationJob,
+    DepthGenerationResult,
+    DepthGenerator,
+    resolve_cli_binary,
+)
 
 log = logging.getLogger(__name__)
+
+# Image extensions accepted directly as static frames if mpv is stopped.
+_STATIC_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
 
 # Win32 Hotkey Modifiers
 MOD_ALT = 0x0001
@@ -220,10 +235,36 @@ QLabel[role="value-badge"] {
 }
 """
 
-
 WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WIN_RUN_VALUE = "DesktopSuite"
 
+class _MpvScreenshotAdapter:
+    """
+    Normalizes ``screenshot_to_file(path, mode='window')`` across ``WinMpvIPC``
+    and ``MpvIPC`` so DepthGenerator can grab 1:1 cropped frames on Windows.
+    """
+
+    def __init__(self, ipc: Any) -> None:
+        self._ipc = ipc
+
+    def screenshot_to_file(
+        self,
+        path: str | os.PathLike[str],
+        mode: str = "window",
+    ) -> bool:
+        if self._ipc is None:
+            return False
+        if hasattr(self._ipc, "screenshot_to_file"):
+            return bool(self._ipc.screenshot_to_file(path, mode=mode))
+        dest = Path(os.path.abspath(os.fspath(path)))
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        if hasattr(self._ipc, "send_command"):
+            res = self._ipc.send_command(["screenshot-to-file", str(dest), mode])
+            return isinstance(res, dict) and res.get("error") == "success"
+        return False
 
 def get_windows_startup_dir() -> Path:
     """Return the Windows user startup directory."""
@@ -231,7 +272,6 @@ def get_windows_startup_dir() -> Path:
     if appdata:
         return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     return Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-
 
 def configure_windows_autostart(
     enabled: bool,
@@ -287,7 +327,6 @@ def configure_windows_autostart(
         log.warning("Failed to update HKCU Run autostart (enabled=%s): %s", enabled, exc)
         return False
 
-
 class ControlCenterWindow(QMainWindow):
     """
     Full-featured Control Center GUI for DesktopSuite on Windows.
@@ -295,6 +334,11 @@ class ControlCenterWindow(QMainWindow):
 
     HOTKEY_ID = 1001
     QUIT_HOTKEY_ID = 1002
+
+    # Thread-safe Qt signals for background DepthGenerator updates.
+    _depth_progress_sig = pyqtSignal(str, float)
+    _depth_done_sig = pyqtSignal(object)
+    _depth_error_sig = pyqtSignal(object)
 
     def __init__(self, controller: Any) -> None:
         super().__init__()
@@ -305,6 +349,13 @@ class ControlCenterWindow(QMainWindow):
         self._current_hotkey = self.cfg.get("wallpaper.shortcut", "Win + W (Default)")
         self._current_quit_hotkey = self.cfg.get("app.quit_shortcut", "Disabled")
         self._cfg_dirty = False
+        self._depth_generator = DepthGenerator()
+        self._depth_job: Optional[DepthGenerationJob] = None
+
+        self._depth_progress_sig.connect(self._on_depth_progress_ui)
+        self._depth_done_sig.connect(self._on_depth_complete_ui)
+        self._depth_error_sig.connect(self._on_depth_error_ui)
+
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(300)
@@ -634,6 +685,8 @@ class ControlCenterWindow(QMainWindow):
     def force_close(self) -> None:
         """Force real window shutdown during application exit (bypasses close-to-tray)."""
         self._allow_close = True
+        if self._depth_job is not None and not self._depth_job.done:
+            self._depth_job.cancel()
         try:
             self._flush_cfg_save()
         except Exception:
@@ -662,6 +715,8 @@ class ControlCenterWindow(QMainWindow):
             return
 
         log.info("ControlCenterWindow.closeEvent() -> closing Control Center (allow_close=%s)", self._allow_close)
+        if self._depth_job is not None and not self._depth_job.done:
+            self._depth_job.cancel()
         self._unregister_all_hotkeys()
         event.accept()
         if not self._allow_close and hasattr(self.ctrl, "quit_app"):
@@ -1190,7 +1245,128 @@ class ControlCenterWindow(QMainWindow):
         self._update_independent_visibility(self.chk_ind.isChecked())
         layout.addWidget(grp_sc)
 
-        # 5. Interactive Drag-and-Drop Positioning
+        # 5. Depth Effect (iOS / Android Foreground Occlusion)
+        grp_depth = QGroupBox("Depth Effect (Foreground Occlusion)")
+        v_depth = QVBoxLayout(grp_depth)
+        v_depth.setSpacing(10)
+
+        lbl_depth_desc = QLabel(
+            "Tuck the clock, date, and audio visualizer cleanly behind mountains, cars, "
+            "or foreground subjects using a cached depth map or custom PNG mask."
+        )
+        lbl_depth_desc.setWordWrap(True)
+        lbl_depth_desc.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        lbl_depth_desc.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        v_depth.addWidget(lbl_depth_desc)
+
+        self.chk_depth_enabled = QCheckBox("Enable Depth Effect")
+        self.chk_depth_enabled.setChecked(bool(self.cfg.get("canvas.depth_enabled", False)))
+        self.chk_depth_enabled.toggled.connect(self._on_depth_enabled_toggled)
+        v_depth.addWidget(self.chk_depth_enabled)
+
+        h_dmask = QHBoxLayout()
+        h_dmask.setSpacing(8)
+        h_dmask.addWidget(self._make_field_label("Active Mask:"))
+        cur_mask = str(self.cfg.get("canvas.depth_mask_path") or "")
+        mask_display = Path(cur_mask).name if cur_mask else "None loaded"
+        self.lbl_depth_mask = QLabel(mask_display)
+        self.lbl_depth_mask.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_depth_mask.setToolTip(cur_mask)
+        self.lbl_depth_mask.setStyleSheet("color: #a6adc8; font-style: italic;")
+        h_dmask.addWidget(self.lbl_depth_mask, 1)
+        v_depth.addLayout(h_dmask)
+
+        h_depth_btns = QHBoxLayout()
+        h_depth_btns.setSpacing(8)
+
+        self.btn_depth_gen = QPushButton("✨  Generate Depth Map")
+        self.btn_depth_gen.setMinimumWidth(0)
+        self._apply_depth_gen_btn_style(running=False)
+        self.btn_depth_gen.clicked.connect(self._on_generate_depth_clicked)
+
+        self.btn_depth_import = QPushButton("Import Custom Mask / Depth Map...")
+        self.btn_depth_import.setMinimumWidth(0)
+        self.btn_depth_import.clicked.connect(self._on_import_depth_mask)
+
+        h_depth_btns.addWidget(self.btn_depth_gen, 1)
+        h_depth_btns.addWidget(self.btn_depth_import, 1)
+        v_depth.addLayout(h_depth_btns)
+
+        self.lbl_depth_status = QLabel("Ready — generate from active wallpaper or import any PNG mask.")
+        self.lbl_depth_status.setWordWrap(True)
+        self.lbl_depth_status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.lbl_depth_status.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        v_depth.addWidget(self.lbl_depth_status)
+
+        # Depth Cutoff (0 - 255)
+        raw_cutoff = self.cfg.get("canvas.depth_cutoff")
+        cutoff_val = int(round(float(raw_cutoff))) if raw_cutoff is not None else 128
+        cutoff_val = max(0, min(255, cutoff_val))
+        h_cut = QHBoxLayout()
+        h_cut.setSpacing(8)
+        h_cut.addWidget(self._make_field_label("Depth Cutoff:"))
+        self.lbl_depth_cutoff_val = self._make_value_badge(str(cutoff_val))
+        self.sl_depth_cutoff = QSlider(Qt.Horizontal)
+        self.sl_depth_cutoff.setRange(0, 255)
+        self.sl_depth_cutoff.setValue(cutoff_val)
+        self.sl_depth_cutoff.valueChanged.connect(self._on_depth_cutoff_changed)
+        self.sl_depth_cutoff.sliderReleased.connect(
+            lambda: (self._flush_cfg_save(), log.info("UI Slider released: depth_cutoff=%d", self.sl_depth_cutoff.value()))
+        )
+        h_cut.addWidget(self.sl_depth_cutoff, 1)
+        h_cut.addWidget(self.lbl_depth_cutoff_val)
+        v_depth.addLayout(h_cut)
+
+        # Edge Feather (1 - 30)
+        raw_feather = self.cfg.get("canvas.depth_feather")
+        feather_val = int(round(float(raw_feather))) if raw_feather is not None else 8
+        feather_val = max(1, min(30, feather_val))
+        h_fea = QHBoxLayout()
+        h_fea.setSpacing(8)
+        h_fea.addWidget(self._make_field_label("Edge Feather:"))
+        self.lbl_depth_feather_val = self._make_value_badge(f"{feather_val}px")
+        self.sl_depth_feather = QSlider(Qt.Horizontal)
+        self.sl_depth_feather.setRange(1, 30)
+        self.sl_depth_feather.setValue(feather_val)
+        self.sl_depth_feather.valueChanged.connect(self._on_depth_feather_changed)
+        self.sl_depth_feather.sliderReleased.connect(
+            lambda: (self._flush_cfg_save(), log.info("UI Slider released: depth_feather=%d", self.sl_depth_feather.value()))
+        )
+        h_fea.addWidget(self.sl_depth_feather, 1)
+        h_fea.addWidget(self.lbl_depth_feather_val)
+        v_depth.addLayout(h_fea)
+
+        # Mask Strength (0 - 100%)
+        raw_strength = self.cfg.get("canvas.depth_strength")
+        strength_pct = int(round(float(raw_strength) * 100.0)) if raw_strength is not None else 100
+        strength_pct = max(0, min(100, strength_pct))
+        h_str = QHBoxLayout()
+        h_str.setSpacing(8)
+        h_str.addWidget(self._make_field_label("Mask Strength:"))
+        self.lbl_depth_strength_val = self._make_value_badge(f"{strength_pct}%")
+        self.sl_depth_strength = QSlider(Qt.Horizontal)
+        self.sl_depth_strength.setRange(0, 100)
+        self.sl_depth_strength.setValue(strength_pct)
+        self.sl_depth_strength.valueChanged.connect(self._on_depth_strength_changed)
+        self.sl_depth_strength.sliderReleased.connect(
+            lambda: (self._flush_cfg_save(), log.info("UI Slider released: depth_strength=%d%%", self.sl_depth_strength.value()))
+        )
+        h_str.addWidget(self.sl_depth_strength, 1)
+        h_str.addWidget(self.lbl_depth_strength_val)
+        v_depth.addLayout(h_str)
+
+        # Invert Depth
+        self.chk_depth_invert = QCheckBox("Invert Depth Polarity")
+        self.chk_depth_invert.setToolTip(
+            "Flip near/far depth polarity if a depth map masks the background instead of the foreground"
+        )
+        self.chk_depth_invert.setChecked(bool(self.cfg.get("canvas.depth_invert", False)))
+        self.chk_depth_invert.toggled.connect(lambda v: self._set_canvas_cfg("canvas.depth_invert", v))
+        v_depth.addWidget(self.chk_depth_invert)
+
+        layout.addWidget(grp_depth)
+
+        # 6. Interactive Drag-and-Drop Positioning
         grp_drag = QGroupBox("Layout && Positioning")
         v_drag = QVBoxLayout(grp_drag)
         v_drag.setSpacing(10)
@@ -1247,7 +1423,7 @@ class ControlCenterWindow(QMainWindow):
         layout.addStretch()
 
     # -----------------------------------------------------------------------
-    # Tab 2: App Settings & Notification Tray
+    # Tab 3: App Settings & Notification Tray
     # -----------------------------------------------------------------------
 
     def _build_app_settings_tab(self, layout: QVBoxLayout) -> None:
@@ -1422,6 +1598,225 @@ class ControlCenterWindow(QMainWindow):
         self._update_engine_status()
         editing = bool(getattr(self.ctrl, "canvas", None) and getattr(self.ctrl.canvas, "_edit_mode", False))
         self._apply_drag_btn_style(editing)
+
+    # -----------------------------------------------------------------------
+    # Depth Effect Helpers & Callbacks
+    # -----------------------------------------------------------------------
+
+    def _apply_depth_gen_btn_style(self, running: bool) -> None:
+        if running:
+            self.btn_depth_gen.setText("■  Cancel Generation")
+            self.btn_depth_gen.setStyleSheet("""
+                QPushButton {
+                    background-color: #f38ba8;
+                    color: #11111b;
+                    border-radius: 6px;
+                    padding: 7px 12px;
+                    font-weight: bold;
+                    border: none;
+                }
+                QPushButton:hover {
+                    background-color: #f5c2e7;
+                }
+            """)
+        else:
+            self.btn_depth_gen.setText("✨  Generate Depth Map")
+            self.btn_depth_gen.setStyleSheet("""
+                QPushButton {
+                    background-color: #89b4fa;
+                    color: #11111b;
+                    border-radius: 6px;
+                    padding: 7px 12px;
+                    font-weight: bold;
+                    border: none;
+                }
+                QPushButton:hover {
+                    background-color: #b4befe;
+                }
+            """)
+
+    def _on_depth_enabled_toggled(self, enabled: bool) -> None:
+        if self._building:
+            return
+        self._set_canvas_cfg("canvas.depth_enabled", enabled)
+
+    def _on_depth_cutoff_changed(self, val: int) -> None:
+        self.lbl_depth_cutoff_val.setText(str(val))
+        if self._building:
+            return
+        allowed, _ = get_rate_limiter().check("ui:slider:depth_cutoff", interval=0.5)
+        self._set_canvas_cfg("canvas.depth_cutoff", int(val), quiet=not allowed, defer_save=True)
+
+    def _on_depth_feather_changed(self, val: int) -> None:
+        self.lbl_depth_feather_val.setText(f"{val}px")
+        if self._building:
+            return
+        allowed, _ = get_rate_limiter().check("ui:slider:depth_feather", interval=0.5)
+        self._set_canvas_cfg("canvas.depth_feather", int(val), quiet=not allowed, defer_save=True)
+
+    def _on_depth_strength_changed(self, val: int) -> None:
+        self.lbl_depth_strength_val.setText(f"{val}%")
+        if self._building:
+            return
+        strength = round(val / 100.0, 3)
+        allowed, _ = get_rate_limiter().check("ui:slider:depth_strength", interval=0.5)
+        self._set_canvas_cfg("canvas.depth_strength", strength, quiet=not allowed, defer_save=True)
+
+    def _on_import_depth_mask(self) -> None:
+        log.info("UI Action: Click Import Custom Mask / Depth Map")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Depth Map or Foreground Mask Image",
+            "",
+            "Image Files (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*.*)",
+        )
+        if not path:
+            log.info("UI Import Custom Mask cancelled")
+            return
+
+        log.info("UI Custom Depth Mask selected: %s", path)
+        self.lbl_depth_mask.setText(Path(path).name)
+        self.lbl_depth_mask.setToolTip(path)
+        self.lbl_depth_status.setText(f"● Loaded custom mask: {Path(path).name}")
+        self.lbl_depth_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
+
+        self.cfg.set("canvas.depth_mask_path", path)
+        self.cfg.set("canvas.depth_enabled", True)
+        self.cfg.save()
+
+        self._building = True
+        self.chk_depth_enabled.setChecked(True)
+        self._building = False
+        self.ctrl.reload_canvas()
+
+    def _resolve_win_mpv_ipc(self) -> Optional[_MpvScreenshotAdapter]:
+        ipc = getattr(self.ctrl.engine, "ipc", None)
+        if ipc is None:
+            try:
+                from src.wallpaper.win_engine import WinMpvIPC
+                ipc = WinMpvIPC()
+            except Exception:
+                ipc = None
+        if ipc is None:
+            return None
+        return _MpvScreenshotAdapter(ipc)
+
+    def _on_generate_depth_clicked(self) -> None:
+        if self._depth_job is not None and not self._depth_job.done:
+            log.info("UI Action: Cancel Depth Map Generation")
+            self._depth_job.cancel()
+            self.lbl_depth_status.setText("Cancelling depth generation...")
+            self.lbl_depth_status.setStyleSheet("color: #fab387; font-size: 11px;")
+            return
+
+        log.info("UI Action: Click Generate Depth Map")
+        wp_path = str(self.cfg.get("wallpaper.video_path") or "")
+        engine_running = bool(self.ctrl.engine.is_running())
+        frame_path: Optional[str] = None
+        mpv_ipc: Optional[_MpvScreenshotAdapter] = None
+
+        if engine_running:
+            mpv_ipc = self._resolve_win_mpv_ipc()
+        elif wp_path and Path(wp_path).is_file() and Path(wp_path).suffix.lower() in _STATIC_IMAGE_EXTS:
+            frame_path = wp_path
+        else:
+            QMessageBox.information(
+                self,
+                "Wallpaper Not Running",
+                "Start your live wallpaper first so DesktopSuite can capture an exact 1:1 cropped frame "
+                "from mpv, or use 'Import Custom Mask / Depth Map...' to load any PNG directly.",
+            )
+            return
+
+        cli_ready = resolve_cli_binary(DEPTH_BIN_DIR) is not None
+        model_ready = (DEPTH_MODELS_DIR / DEFAULT_MODEL_FILENAME).is_file()
+        if not (cli_ready and model_ready):
+            reply = QMessageBox.question(
+                self,
+                "Download Optional Depth Effect Add-on?",
+                "Generating automatic depth maps requires the one-shot da3-cli binary and "
+                f"{DEFAULT_MODEL_FILENAME} (~30 MB total).\n\n"
+                "It runs once per wallpaper, caches the result to disk, and exits immediately "
+                "(0% runtime overhead).\n\nDownload and generate now?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if reply != QMessageBox.Yes:
+                log.info("User declined optional depth add-on download")
+                return
+
+        canvas = getattr(self.ctrl, "canvas", None)
+        canvas_w = int(getattr(canvas, "width", 1366) or 1366)
+        canvas_h = int(getattr(canvas, "height", 768) or 768)
+        key_path = wp_path or frame_path or "live_wallpaper"
+
+        self._apply_depth_gen_btn_style(running=True)
+        self.btn_depth_import.setEnabled(False)
+        self.lbl_depth_status.setText("Starting depth map generation...")
+        self.lbl_depth_status.setStyleSheet("color: #89b4fa; font-size: 11px;")
+
+        self._depth_job = self._depth_generator.generate_async(
+            wallpaper_path=key_path,
+            canvas_width=canvas_w,
+            canvas_height=canvas_h,
+            mpv_ipc=mpv_ipc,
+            frame_path=frame_path,
+            force=False,
+            auto_download=True,
+            on_progress=lambda stage, frac: self._depth_progress_sig.emit(stage, frac),
+            on_complete=lambda res: self._depth_done_sig.emit(res),
+            on_error=lambda exc: self._depth_error_sig.emit(exc),
+        )
+
+    def _on_depth_progress_ui(self, stage: str, frac: float) -> None:
+        pct = int(round(max(0.0, min(1.0, frac)) * 100.0))
+        self.lbl_depth_status.setText(f"{stage} ({pct}%)")
+        self.lbl_depth_status.setStyleSheet("color: #89b4fa; font-size: 11px;")
+
+    def _on_depth_complete_ui(self, res: DepthGenerationResult) -> None:
+        self._apply_depth_gen_btn_style(running=False)
+        self.btn_depth_import.setEnabled(True)
+        self._depth_job = None
+
+        mask_str = str(res.mask_path)
+        self.lbl_depth_mask.setText(res.mask_path.name)
+        self.lbl_depth_mask.setToolTip(mask_str)
+        if res.from_cache:
+            self.lbl_depth_status.setText("● Loaded cached depth map (0% inference cost)")
+        else:
+            self.lbl_depth_status.setText(f"● Depth map ready ({res.elapsed_s:.1f}s, cached to disk)")
+        self.lbl_depth_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
+
+        self.cfg.set("canvas.depth_mask_path", mask_str)
+        self.cfg.set("canvas.depth_enabled", True)
+        self.cfg.save()
+
+        self._building = True
+        self.chk_depth_enabled.setChecked(True)
+        self._building = False
+        self.ctrl.reload_canvas()
+        log.info("Depth map applied: %s (cached=%s)", mask_str, res.from_cache)
+
+    def _on_depth_error_ui(self, exc: BaseException) -> None:
+        self._apply_depth_gen_btn_style(running=False)
+        self.btn_depth_import.setEnabled(True)
+        self._depth_job = None
+
+        if isinstance(exc, DepthCancelledError):
+            self.lbl_depth_status.setText("Depth map generation cancelled.")
+            self.lbl_depth_status.setStyleSheet("color: #fab387; font-size: 11px;")
+            log.info("Depth generation cancelled")
+            return
+
+        log.warning("Depth generation failed: %s", exc)
+        self.lbl_depth_status.setText(f"⚠ Failed: {exc}")
+        self.lbl_depth_status.setStyleSheet("color: #f38ba8; font-size: 11px;")
+        QMessageBox.warning(
+            self,
+            "Depth Map Generation Failed",
+            f"Could not generate depth map:\n\n{exc}\n\n"
+            "You can still test Depth Effect anytime using 'Import Custom Mask / Depth Map...'.",
+        )
 
     # -----------------------------------------------------------------------
     # Helper methods & Callbacks
@@ -1637,7 +2032,6 @@ class ControlCenterWindow(QMainWindow):
         self.cfg.set("positions.visualizer", {"x": cx, "y": int(sh * 0.55)})
         self.cfg.save()
         self.ctrl.reload_canvas()
-
 
 def create_control_center(ctrl: Any) -> ControlCenterWindow:
     return ControlCenterWindow(ctrl)

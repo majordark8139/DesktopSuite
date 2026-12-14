@@ -25,12 +25,12 @@ from PyQt5.QtWidgets import QWidget, QApplication
 from PyQt5.QtCore import Qt, QTimer, QPoint, QRect
 from PyQt5.QtGui import QPainter, QImage
 
+from src.canvas.depth_mask import DepthMaskManager
 from src.core.diagnostics import get_rate_limiter
 from src.themes.base import TimeData
 from src.canvas.drag_controller import DragController
 
 log = logging.getLogger(__name__)
-
 
 _SECOND_PRECISION_THEMES = frozenset({"Circular Orbit", "Matrix CLI"})
 
@@ -151,7 +151,6 @@ else:
     _WINDOWPOS = None
     _WINEVENTPROC = None
 
-
 def _find_desktop_anchor_hwnd(user32_lib: Any = None) -> int:
     """Return WorkerW hosting SHELLDLL_DefView on Windows, falling back to Progman."""
     u32 = user32_lib or _user32
@@ -164,7 +163,6 @@ def _find_desktop_anchor_hwnd(user32_lib: Any = None) -> int:
         cur = u32.FindWindowExW(0, cur, "WorkerW", None)
     progman = u32.FindWindowW("Progman", None)
     return int(progman or 0)
-
 
 def _is_window_above(hwnd_a: int, hwnd_b: int, user32_lib: Any = None, max_steps: int = 512) -> bool:
     """Return True if top-level hwnd_a sits strictly above hwnd_b in the Win32 Z-order."""
@@ -179,7 +177,6 @@ def _is_window_above(hwnd_a: int, hwnd_b: int, user32_lib: Any = None, max_steps
         cur = u32.GetWindow(cur, _GW_HWNDNEXT)
         steps += 1
     return False
-
 
 def _place_above_anchor(
     canvas_hwnd: int,
@@ -218,7 +215,6 @@ def _place_above_anchor(
     err = int(k32.GetLastError()) if k32 is not None else last_err
     return ok, _HWND_TOP, err
 
-
 class WinDesktopCanvasWindow(QWidget):
     """
     Hardware-composited, click-through transparent desktop HUD overlay window.
@@ -239,6 +235,8 @@ class WinDesktopCanvasWindow(QWidget):
 
         self.drag = DragController(self.cfg)
         self._edit_mode = False
+        self._depth_mask = DepthMaskManager()
+        self._depth_key: Optional[tuple] = None
 
         # Configure borderless, transparent, non-activating desktop overlay.
         # Omit Qt.WindowStaysOnBottomHint so Qt doesn't shove it beneath WorkerW #1 / mpv.
@@ -260,8 +258,8 @@ class WinDesktopCanvasWindow(QWidget):
         self.setGeometry(0, 0, self.width, self.height)
 
         # Dual Cairo-Qt zero-copy surfaces:
-        #   _static_surface caches clock + date + background (rebuilt ~1x/min or 1x/sec)
-        #   _shared_surface composites only the dirty region + live audio bars at 30 FPS
+        #   _static_surface caches unmasked clock + date + background (rebuilt ~1x/min or 1x/sec)
+        #   _shared_surface composites dirty slice + live audio bars + DEST_OUT depth mask at 25 FPS
         from src.core.win7_font_engine import SharedCairoQtSurface, get_font_registry
         self._font_registry = get_font_registry()
         self._shared_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
@@ -324,6 +322,7 @@ class WinDesktopCanvasWindow(QWidget):
             pass
         self.hide()
         self.close()
+        self._depth_mask.clear()
         self._ctx = None
         self._surface = None
         self._static_ctx = None
@@ -349,6 +348,8 @@ class WinDesktopCanvasWindow(QWidget):
 
     def reload_config(self) -> None:
         self.drag._load_positions()
+        self._depth_mask.invalidate()
+        self._depth_key = None
         self._static_key = None
         self._force_full_repaint = True
         self.update()
@@ -542,6 +543,9 @@ class WinDesktopCanvasWindow(QWidget):
 
     def _snapshot_cfg(self) -> dict[str, Any]:
         independent_scales = bool(self.cfg.get("canvas.independent_scales"))
+        raw_cutoff = self.cfg.get("canvas.depth_cutoff")
+        raw_feather = self.cfg.get("canvas.depth_feather")
+        raw_strength = self.cfg.get("canvas.depth_strength")
         return {
             "scale": float(self.cfg.get("canvas.scale") or 1.0),
             "independent_scales": independent_scales,
@@ -557,7 +561,24 @@ class WinDesktopCanvasWindow(QWidget):
             "clock_enabled": bool(self.cfg.get("canvas.clock_enabled", True)),
             "date_enabled": bool(self.cfg.get("canvas.date_enabled", True)),
             "visualizer_enabled": bool(self.cfg.get("canvas.visualizer_enabled", True)),
+            "depth_enabled": bool(self.cfg.get("canvas.depth_enabled", False)),
+            "depth_mask_path": str(self.cfg.get("canvas.depth_mask_path") or ""),
+            "depth_cutoff": float(raw_cutoff) if raw_cutoff is not None else 128.0,
+            "depth_feather": float(raw_feather) if raw_feather is not None else 8.0,
+            "depth_strength": float(raw_strength) if raw_strength is not None else 1.0,
+            "depth_invert": bool(self.cfg.get("canvas.depth_invert", False)),
         }
+
+    def _build_depth_key(self, cfg: dict[str, Any]) -> tuple:
+        return (
+            cfg["depth_enabled"],
+            cfg["depth_mask_path"],
+            cfg["depth_cutoff"],
+            cfg["depth_feather"],
+            cfg["depth_strength"],
+            cfg["depth_invert"],
+            self.drag.is_dragging(),
+        )
 
     def _compute_vis_geom(self, cfg: dict[str, Any]) -> tuple[dict[str, float], int, int, QRect]:
         pos_vis = self.drag.components.get("visualizer", {"x": 468.0, "y": 410.0})
@@ -681,6 +702,7 @@ class WinDesktopCanvasWindow(QWidget):
 
         cfg = self._snapshot_cfg()
         static_dirty = (self._build_static_key(cfg) != self._static_key)
+        depth_dirty = (self._build_depth_key(cfg) != self._depth_key)
 
         max_audio_bar = 0.0
         if cfg["visualizer_enabled"]:
@@ -699,12 +721,23 @@ class WinDesktopCanvasWindow(QWidget):
         max_render_bar = float(np.max(self._render_bars))
         bars_active = cfg["visualizer_enabled"] and (max_audio_bar > 0.001 or max_render_bar > 0.001)
 
-        if not static_dirty and not bars_active and not self._had_vis_bars and not self._force_full_repaint:
+        if (
+            not static_dirty
+            and not depth_dirty
+            and not bars_active
+            and not self._had_vis_bars
+            and not self._force_full_repaint
+        ):
             return
 
         if static_dirty or self._force_full_repaint:
             self._rebuild_static_layer(cfg)
             self._force_full_repaint = False
+            self._had_vis_bars = bars_active
+            self._prev_vis_rect = self._vis_dirty_rect if bars_active else QRect()
+            self.update()
+        elif depth_dirty:
+            # Depth slider/state changes do not require rebuilding FreeType text on _static_surface.
             self._had_vis_bars = bars_active
             self._prev_vis_rect = self._vis_dirty_rect if bars_active else QRect()
             self.update()
@@ -755,7 +788,21 @@ class WinDesktopCanvasWindow(QWidget):
                 self._log_paint_error("draw_visualizer", exc)
             self._ctx.restore()
 
-        # Drag overlay only when in edit mode
+        # Depth Effect foreground mask (OPERATOR_DEST_OUT) — applied to widgets BEFORE edit handles.
+        # Softens to ~0.40 alpha while actively dragging so widgets stay visible behind subjects.
+        self._depth_mask.sync_from_config(cfg, self.width, self.height)
+        self._depth_key = self._build_depth_key(cfg)
+        if self._depth_mask.is_active:
+            try:
+                self._depth_mask.apply(
+                    self._ctx,
+                    is_dragging=self.drag.is_dragging(),
+                    clip_rect=(dirty.x(), dirty.y(), dirty.width(), dirty.height()),
+                )
+            except Exception as exc:
+                self._log_paint_error("depth_mask", exc)
+
+        # Drag overlay only when in edit mode (drawn AFTER DEST_OUT so handles stay visible)
         if self._edit_mode:
             self._ctx.save()
             self._ctx.rectangle(dirty.x(), dirty.y(), dirty.width(), dirty.height())
