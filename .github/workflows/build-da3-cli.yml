@@ -57,13 +57,21 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_TESTING=OFF \
             -DDA_BUILD_CLI=ON \
+            -DDA_BUILD_TESTS=OFF \
             -DDA_GGML_LLAMAFILE=ON \
+            -DDA_HAS_AVX512F=OFF \
+            -DGGML_STATIC=ON \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
             -DGGML_NATIVE=OFF \
+            -DGGML_SSE42=ON \
             -DGGML_AVX=ON \
             -DGGML_AVX2=ON \
             -DGGML_FMA=ON \
             -DGGML_F16C=ON \
+            -DGGML_BMI2=ON \
             -DGGML_AVX512=OFF \
+            -DGGML_OPENMP=OFF \
             -DGGML_CUDA=OFF \
             -DGGML_VULKAN=OFF \
             -DGGML_OPENCL=OFF \
@@ -72,8 +80,9 @@ jobs:
             -DGGML_METAL=OFF \
             -DGGML_BLAS=OFF \
             -DGGML_RPC=OFF \
-            -DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -O3" \
-            -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -O3" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=TRUE \
+            -DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -DNTDDI_VERSION=0x06010000 -O3" \
+            -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -DNTDDI_VERSION=0x06010000 -O3" \
             -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -Wl,--subsystem,console:6.01"
 
       - name: Build da3-cli.exe
