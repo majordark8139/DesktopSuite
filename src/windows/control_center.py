@@ -256,7 +256,7 @@ class _MpvScreenshotAdapter:
             return False
         if hasattr(self._ipc, "screenshot_to_file"):
             return bool(self._ipc.screenshot_to_file(path, mode=mode))
-        dest = Path(os.path.abspath(os.fspath(path)))
+        dest = Path(os.fspath(path)).resolve()
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -1685,12 +1685,21 @@ class ControlCenterWindow(QMainWindow):
         self.ctrl.reload_canvas()
 
     def _resolve_win_mpv_ipc(self) -> Optional[_MpvScreenshotAdapter]:
-        ipc = getattr(self.ctrl.engine, "ipc", None)
+        engine = self.ctrl.engine
+        ipc = getattr(engine, "_ipc", None) or getattr(engine, "ipc", None)
         if ipc is None:
             try:
+                import glob
                 from src.wallpaper.win_engine import WinMpvIPC
-                ipc = WinMpvIPC()
-            except Exception:
+
+                pipe_path = getattr(engine, "ipc_pipe_path", None)
+                if not pipe_path:
+                    pipes = sorted(glob.glob(r"\\.\pipe\mpv-livewal-*"))
+                    pipe_path = pipes[0] if pipes else None
+                if pipe_path:
+                    ipc = WinMpvIPC(pipe_path)
+            except Exception as exc:
+                log.warning("Could not resolve WinMpvIPC: %s", exc)
                 ipc = None
         if ipc is None:
             return None
@@ -1741,8 +1750,10 @@ class ControlCenterWindow(QMainWindow):
                 return
 
         canvas = getattr(self.ctrl, "canvas", None)
-        canvas_w = int(getattr(canvas, "width", 1366) or 1366)
-        canvas_h = int(getattr(canvas, "height", 768) or 768)
+        raw_w = getattr(canvas, "width", 1366)
+        raw_h = getattr(canvas, "height", 768)
+        canvas_w = int((raw_w() if callable(raw_w) else raw_w) or 1366)
+        canvas_h = int((raw_h() if callable(raw_h) else raw_h) or 768)
         key_path = wp_path or frame_path or "live_wallpaper"
 
         self._apply_depth_gen_btn_style(running=True)
