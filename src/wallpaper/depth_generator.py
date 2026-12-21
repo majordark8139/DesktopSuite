@@ -77,6 +77,7 @@ DEFAULT_CLI_LINUX_URL: str = f"{DEFAULT_CLI_RELEASE_BASE}/da3-cli-linux-x64"
 DEFAULT_GUIDED_RADIUS: int = 12
 DEFAULT_GUIDED_EPS: float = 1e-3
 DEFAULT_GUIDED_SUBSAMPLE: int = 4
+DEFAULT_DEPTH_GAMMA: float = 0.42
 DEFAULT_CLI_TIMEOUT_S: float = 120.0
 DEFAULT_DOWNLOAD_TIMEOUT_S: float = 30.0
 _DOWNLOAD_CHUNK_BYTES: int = 65536
@@ -630,7 +631,7 @@ def compute_depth_cache_key(
             file_size = 0 if file_size is None else file_size
 
     key_material = (
-        f"v1|{abs_path}|{int(mtime_ns)}|{int(file_size)}|"
+        f"v2|{abs_path}|{int(mtime_ns)}|{int(file_size)}|"
         f"{int(canvas_width)}x{int(canvas_height)}|{model_id}"
     )
     return hashlib.sha256(key_material.encode("utf-8")).hexdigest()
@@ -1178,7 +1179,10 @@ class DepthGenerator:
             subsample=self.guided_subsample,
             clip_range=(0.0, 1.0),
         )
-        return save_depth_png(refined, dest_png_path)
+        # Non-linear gamma stretch spreads distant mountains/horizons across a
+        # usable range of the 0-255 Depth Cutoff slider instead of cramming them into 1-5.
+        curved = np.power(np.clip(refined, 0.0, 1.0), DEFAULT_DEPTH_GAMMA).astype(np.float32)
+        return save_depth_png(curved, dest_png_path)
 
     def generate_depth_mask(
         self,
@@ -1270,9 +1274,11 @@ class DepthGenerator:
                     raise DepthGenerationError(
                         "Either frame_path or mpv_ipc must be provided to capture the wallpaper frame"
                     )
-                _report("Capturing 1:1 wallpaper frame from mpv", 0.52)
+                _report("Capturing clean wallpaper frame from mpv", 0.52)
                 active_frame = tmp_dir / "mpv_frame.png"
-                if not mpv_ipc.screenshot_to_file(active_frame, mode="window"):
+                # Use mode="video" so overlapping OS windows (Control Center, taskbar,
+                # and the clock overlay itself) never contaminate the depth map.
+                if not mpv_ipc.screenshot_to_file(active_frame, mode="video"):
                     raise DepthGenerationError("mpv screenshot-to-file command failed")
                 if not active_frame.is_file() or active_frame.stat().st_size == 0:
                     raise DepthGenerationError(

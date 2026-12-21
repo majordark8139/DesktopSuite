@@ -128,13 +128,13 @@ DEFAULTS: dict[str, Any] = {
         # Font family used for clock and date labels.
         "font_family": "Sans",
 
-        # Master canvas scale multiplier (0.5 to 2.5).
+        # Master canvas scale multiplier (0.2 to 4.0).
         "scale": 1.0,
 
         # Subtle dark drop shadow behind clock/date text for legibility on bright video frames.
         "text_shadow": True,
 
-        # Independent element scaling toggle and individual scale multipliers (0.4 to 3.0).
+        # Independent element scaling toggle and individual scale multipliers (0.2 to 5.0).
         "independent_scales": False,
         "clock_scale": 1.0,
         "date_scale": 1.0,
@@ -147,9 +147,12 @@ DEFAULTS: dict[str, Any] = {
         "depth_enabled": False,
         "depth_mask_path": "",
         "depth_cutoff": 128,
-        "depth_feather": 8,
+        "depth_feather": 6,
         "depth_strength": 1.0,
         "depth_invert": False,
+        "depth_clock": True,
+        "depth_date": False,
+        "depth_visualizer": False,
     },
 
     # ------------------------------------------------------------------ #

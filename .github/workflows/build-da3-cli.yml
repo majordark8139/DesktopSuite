@@ -11,8 +11,6 @@ on:
   push:
     tags:
       - "v*"
-    paths:
-      - ".github/workflows/build-da3-cli.yml"
 
 permissions:
   contents: read

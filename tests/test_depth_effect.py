@@ -438,5 +438,70 @@ class TestCacheIPCAndRunner(unittest.TestCase):
                 self.assertEqual(r2.mask_path, r1.mask_path)
                 self.assertEqual(m_run.call_count, 1)
 
+    def test_depth_generator_uses_video_mode_and_gamma_spread(self) -> None:
+        from src.core.config import DEFAULTS
+        from src.wallpaper.depth_generator import DEFAULT_DEPTH_GAMMA
+
+        canvas_defaults = DEFAULTS["canvas"]
+        self.assertTrue(canvas_defaults["depth_clock"])
+        self.assertFalse(canvas_defaults["depth_date"])
+        self.assertFalse(canvas_defaults["depth_visualizer"])
+        self.assertLess(DEFAULT_DEPTH_GAMMA, 0.6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_cli = tmp_dir / "bin" / ("da3-cli.exe" if sys.platform == "win32" else "da3-cli")
+            fake_model = tmp_dir / "models" / "depth-anything2-small-q8_0.gguf"
+            fake_cli.parent.mkdir(parents=True, exist_ok=True)
+            fake_model.parent.mkdir(parents=True, exist_ok=True)
+            fake_cli.write_bytes(b"stub")
+            fake_model.write_bytes(b"gguf")
+
+            guide_u8 = np.zeros((32, 32), dtype=np.uint8)
+            guide_u8[16:, :] = 255
+            captured_modes: list[str] = []
+
+            class _FakeIpc:
+                def screenshot_to_file(self, path, mode="video"):
+                    captured_modes.append(mode)
+                    save_depth_png(guide_u8, path)
+                    return True
+
+            def _fake_run_da3(_cli, _model, _inp, pfm_path, **_kw):
+                arr = np.linspace(0.0, 1.0, 32, dtype=np.float32)[:, None].repeat(32, axis=1)
+                return write_pfm(pfm_path, arr, little_endian=True)
+
+            gen = DepthGenerator(
+                cache_dir=tmp_dir / "depth_masks",
+                bin_dir=fake_cli.parent,
+                models_dir=fake_model.parent,
+                guided_radius=2,
+                guided_subsample=1,
+            )
+            with mock.patch("src.wallpaper.depth_generator.run_da3_cli", side_effect=_fake_run_da3):
+                res = gen.generate_depth_mask(
+                    tmp_dir / "live.mp4", 32, 32, mpv_ipc=_FakeIpc(), auto_download=False
+                )
+            self.assertEqual(captured_modes, ["video"])
+            self.assertTrue(res.mask_path.is_file())
+
+    @unittest.skipUnless(sys.platform == "win32", "Requires Windows canvas module")
+    def test_win_component_cfg_clears_independent_flags(self) -> None:
+        from src.canvas.win_window import WinDesktopCanvasWindow
+
+        raw = {
+            "scale": 1.7,
+            "independent_scales": True,
+            "clock_scale": 1.74,
+            "date_scale": 0.5,
+            "visualizer_scale": 2.0,
+        }
+        out = WinDesktopCanvasWindow._make_component_cfg(raw, 1.7 * 1.74)
+        self.assertAlmostEqual(out["scale"], 1.7 * 1.74)
+        self.assertFalse(out["independent_scales"])
+        self.assertEqual(out["clock_scale"], 1.0)
+        self.assertEqual(out["date_scale"], 1.0)
+        self.assertEqual(out["visualizer_scale"], 1.0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

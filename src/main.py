@@ -966,9 +966,9 @@ class CanvasTab(Gtk.Box):
             self._labeled("BG Opacity:", self._opacity_scale), False, False, 0
         )
 
-        # Master Scale slider
-        scale_val = float(self._cfg.get("canvas.scale") or 1.0)
-        adj_scale = Gtk.Adjustment(value=scale_val, lower=0.5, upper=2.5, step_increment=0.05)
+        # Master Scale slider (0.20x to 4.00x)
+        scale_val = max(0.2, min(4.0, float(self._cfg.get("canvas.scale") or 1.0)))
+        adj_scale = Gtk.Adjustment(value=scale_val, lower=0.2, upper=4.0, step_increment=0.05)
         self._scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_scale
         )
@@ -1001,9 +1001,9 @@ class CanvasTab(Gtk.Box):
         indep_vbox.set_margin_bottom(6)
         indep_vbox.set_margin_start(16)
 
-        # Clock Scale slider (0.4x to 3.0x, step 0.05)
-        clk_sc = float(self._cfg.get("canvas.clock_scale") or 1.0)
-        adj_clk = Gtk.Adjustment(value=clk_sc, lower=0.4, upper=3.0, step_increment=0.05)
+        # Clock Scale slider (0.2x to 5.0x, step 0.05)
+        clk_sc = max(0.2, min(5.0, float(self._cfg.get("canvas.clock_scale") or 1.0)))
+        adj_clk = Gtk.Adjustment(value=clk_sc, lower=0.2, upper=5.0, step_increment=0.05)
         self._clock_scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_clk
         )
@@ -1014,9 +1014,9 @@ class CanvasTab(Gtk.Box):
             self._labeled("Clock Scale:", self._clock_scale_slider), False, False, 0
         )
 
-        # Date Scale slider (0.4x to 3.0x, step 0.05)
-        dt_sc = float(self._cfg.get("canvas.date_scale") or 1.0)
-        adj_dt = Gtk.Adjustment(value=dt_sc, lower=0.4, upper=3.0, step_increment=0.05)
+        # Date Scale slider (0.2x to 5.0x, step 0.05)
+        dt_sc = max(0.2, min(5.0, float(self._cfg.get("canvas.date_scale") or 1.0)))
+        adj_dt = Gtk.Adjustment(value=dt_sc, lower=0.2, upper=5.0, step_increment=0.05)
         self._date_scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_dt
         )
@@ -1027,9 +1027,9 @@ class CanvasTab(Gtk.Box):
             self._labeled("Date Scale:", self._date_scale_slider), False, False, 0
         )
 
-        # Visualizer Scale slider (0.4x to 3.0x, step 0.05)
-        vis_sc = float(self._cfg.get("canvas.visualizer_scale") or 1.0)
-        adj_vis_sc = Gtk.Adjustment(value=vis_sc, lower=0.4, upper=3.0, step_increment=0.05)
+        # Visualizer Scale slider (0.2x to 5.0x, step 0.05)
+        vis_sc = max(0.2, min(5.0, float(self._cfg.get("canvas.visualizer_scale") or 1.0)))
+        adj_vis_sc = Gtk.Adjustment(value=vis_sc, lower=0.2, upper=5.0, step_increment=0.05)
         self._vis_scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_vis_sc
         )
@@ -1109,6 +1109,22 @@ class CanvasTab(Gtk.Box):
         self._depth_status_lbl.get_style_context().add_class("muted-label")
         depth_card.pack_start(self._depth_status_lbl, False, False, 0)
 
+        # Per-widget depth target toggles
+        depth_tgt_row = Gtk.Box(spacing=10)
+        self._depth_clock_chk = Gtk.CheckButton(label="Clock")
+        self._depth_clock_chk.set_active(bool(self._cfg.get("canvas.depth_clock", True)))
+        self._depth_clock_chk.connect("toggled", lambda c: self._toggle_canvas("depth_clock", c))
+        self._depth_date_chk = Gtk.CheckButton(label="Date")
+        self._depth_date_chk.set_active(bool(self._cfg.get("canvas.depth_date", False)))
+        self._depth_date_chk.connect("toggled", lambda c: self._toggle_canvas("depth_date", c))
+        self._depth_vis_chk = Gtk.CheckButton(label="Visualizer")
+        self._depth_vis_chk.set_active(bool(self._cfg.get("canvas.depth_visualizer", False)))
+        self._depth_vis_chk.connect("toggled", lambda c: self._toggle_canvas("depth_visualizer", c))
+        depth_tgt_row.pack_start(self._depth_clock_chk, False, False, 0)
+        depth_tgt_row.pack_start(self._depth_date_chk, False, False, 0)
+        depth_tgt_row.pack_start(self._depth_vis_chk, False, False, 0)
+        depth_card.pack_start(self._labeled("Apply To:", depth_tgt_row), False, False, 0)
+
         # Depth Cutoff slider (0 - 255)
         raw_cutoff = self._cfg.get("canvas.depth_cutoff")
         cutoff_val = int(round(float(raw_cutoff))) if raw_cutoff is not None else 128
@@ -1124,11 +1140,11 @@ class CanvasTab(Gtk.Box):
             self._labeled("Depth Cutoff:", self._depth_cutoff_scale), False, False, 0
         )
 
-        # Edge Feather slider (1 - 30)
+        # Edge Feather slider (0 - 30)
         raw_feather = self._cfg.get("canvas.depth_feather")
-        feather_val = int(round(float(raw_feather))) if raw_feather is not None else 8
-        feather_val = max(1, min(30, feather_val))
-        adj_fea = Gtk.Adjustment(value=feather_val, lower=1, upper=30, step_increment=1)
+        feather_val = int(round(float(raw_feather))) if raw_feather is not None else 6
+        feather_val = max(0, min(30, feather_val))
+        adj_fea = Gtk.Adjustment(value=feather_val, lower=0, upper=30, step_increment=1)
         self._depth_feather_scale = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_fea
         )

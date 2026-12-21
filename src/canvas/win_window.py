@@ -268,6 +268,11 @@ class WinDesktopCanvasWindow(QWidget):
         self._surface = self._shared_surface.cairo_surface
         self._static_ctx = self._static_surface.create_context()
         self._static_cairo = self._static_surface.cairo_surface
+        # Lazily allocated only when per-widget Depth Effect masking is active
+        # (avoids push_group() mismatch with QPainter FreeType text and uses 0 RAM when off).
+        self._depth_scratch: Optional[SharedCairoQtSurface] = None
+        self._depth_scratch_ctx: Any = None
+        self._depth_scratch_cairo: Any = None
 
         self._time_data = TimeData.now(is_24h=False)
         self._last_sec = -1
@@ -333,6 +338,11 @@ class WinDesktopCanvasWindow(QWidget):
         if self._static_surface is not None:
             self._static_surface.dispose()
             self._static_surface = None
+        self._depth_scratch_ctx = None
+        self._depth_scratch_cairo = None
+        if self._depth_scratch is not None:
+            self._depth_scratch.dispose()
+            self._depth_scratch = None
         self.deleteLater()
 
     def set_theme(self, theme: Any) -> None:
@@ -348,7 +358,7 @@ class WinDesktopCanvasWindow(QWidget):
 
     def reload_config(self) -> None:
         self.drag._load_positions()
-        self._depth_mask.invalidate()
+        # sync_from_config() already stats path/mtime/size; avoid forcing full PNG re-decode on every slider tick.
         self._depth_key = None
         self._static_key = None
         self._force_full_repaint = True
@@ -564,9 +574,12 @@ class WinDesktopCanvasWindow(QWidget):
             "depth_enabled": bool(self.cfg.get("canvas.depth_enabled", False)),
             "depth_mask_path": str(self.cfg.get("canvas.depth_mask_path") or ""),
             "depth_cutoff": float(raw_cutoff) if raw_cutoff is not None else 128.0,
-            "depth_feather": float(raw_feather) if raw_feather is not None else 8.0,
+            "depth_feather": float(raw_feather) if raw_feather is not None else 6.0,
             "depth_strength": float(raw_strength) if raw_strength is not None else 1.0,
             "depth_invert": bool(self.cfg.get("canvas.depth_invert", False)),
+            "depth_clock": bool(self.cfg.get("canvas.depth_clock", True)),
+            "depth_date": bool(self.cfg.get("canvas.depth_date", False)),
+            "depth_visualizer": bool(self.cfg.get("canvas.depth_visualizer", False)),
         }
 
     def _build_depth_key(self, cfg: dict[str, Any]) -> tuple:
@@ -577,8 +590,81 @@ class WinDesktopCanvasWindow(QWidget):
             cfg["depth_feather"],
             cfg["depth_strength"],
             cfg["depth_invert"],
+            cfg["depth_clock"],
+            cfg["depth_date"],
+            cfg["depth_visualizer"],
             self.drag.is_dragging(),
         )
+
+    @staticmethod
+    def _make_component_cfg(cfg: dict[str, Any], effective_scale: float) -> dict[str, Any]:
+        """Override ``scale`` with the effective component scale and clear flags so themes never double-scale."""
+        return {
+            **cfg,
+            "scale": effective_scale,
+            "independent_scales": False,
+            "clock_scale": 1.0,
+            "date_scale": 1.0,
+            "visualizer_scale": 1.0,
+        }
+
+    def _ensure_depth_scratch(self) -> Any:
+        if self._depth_scratch is None:
+            from src.core.win7_font_engine import SharedCairoQtSurface
+            self._depth_scratch = SharedCairoQtSurface(self.width, self.height, self._font_registry)
+            self._depth_scratch_ctx = self._depth_scratch.create_context()
+            self._depth_scratch_cairo = self._depth_scratch.cairo_surface
+        elif self._depth_scratch_cairo is not self._depth_scratch.cairo_surface:
+            self._depth_scratch_cairo = self._depth_scratch.cairo_surface
+            self._depth_scratch_ctx = self._depth_scratch.create_context()
+        return self._depth_scratch
+
+    def _composite_masked_layer(
+        self,
+        target_surface: Any,
+        draw_fn: Any,
+        *,
+        text_shadow: bool,
+        is_dragging: bool,
+        clip_rect: Optional[tuple[int, int, int, int]] = None,
+    ) -> None:
+        scratch = self._ensure_depth_scratch()
+        if clip_rect is not None:
+            cx, cy, cw, ch = clip_rect
+            scratch.clear_rect_transparent(cx, cy, cw, ch)
+        else:
+            scratch.clear_transparent()
+        if self._depth_scratch_cairo is not scratch.cairo_surface:
+            self._depth_scratch_cairo = scratch.cairo_surface
+            self._depth_scratch_ctx = scratch.create_context()
+        sctx = self._depth_scratch_ctx
+        if hasattr(sctx, "set_text_shadow"):
+            sctx.set_text_shadow(text_shadow)
+        sctx.set_operator(cairo.OPERATOR_OVER)
+        draw_fn(sctx)
+        try:
+            self._depth_mask.apply(
+                sctx,
+                is_dragging=is_dragging,
+                clip_rect=clip_rect,
+            )
+        except Exception as exc:
+            self._log_paint_error("depth_mask", exc)
+        scratch_img = scratch.get_blit_qimage()
+        if target_surface.cairo_surface is not None:
+            target_surface.cairo_surface.flush()
+        painter = QPainter(target_surface.qimage)
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            if clip_rect is not None:
+                cx, cy, cw, ch = clip_rect
+                painter.drawImage(cx, cy, scratch_img, cx, cy, cw, ch)
+            else:
+                painter.drawImage(0, 0, scratch_img)
+        finally:
+            painter.end()
+        if target_surface.cairo_surface is not None:
+            target_surface.cairo_surface.mark_dirty()
 
     def _compute_vis_geom(self, cfg: dict[str, Any]) -> tuple[dict[str, float], int, int, QRect]:
         pos_vis = self.drag.components.get("visualizer", {"x": 468.0, "y": 410.0})
@@ -627,6 +713,7 @@ class WinDesktopCanvasWindow(QWidget):
             int(pos_dt["y"]),
             int(pos_vis["x"]) if self._edit_mode else 0,
             int(pos_vis["y"]) if self._edit_mode else 0,
+            self._build_depth_key(cfg) if (cfg["depth_enabled"] and (cfg["depth_clock"] or cfg["depth_date"])) else None,
         )
 
     def _rebuild_static_layer(self, cfg: dict[str, Any]) -> None:
@@ -642,6 +729,11 @@ class WinDesktopCanvasWindow(QWidget):
             ctx.set_text_shadow(cfg.get("text_shadow", True))
         ctx.set_operator(cairo.OPERATOR_OVER)
 
+        depth_active = self._depth_mask.sync_from_config(cfg, self.width, self.height)
+        is_dragging = self.drag.is_dragging()
+        text_shadow = bool(cfg.get("text_shadow", True))
+        self._depth_key = self._build_depth_key(cfg)
+
         if cfg["background_opacity"] > 0:
             try:
                 self.theme.draw_background(ctx, self.width, self.height, cfg)
@@ -651,30 +743,50 @@ class WinDesktopCanvasWindow(QWidget):
         independent_scales = cfg["independent_scales"]
         if cfg["clock_enabled"]:
             pos_clk = self.drag.components.get("clock", {"x": 468.0, "y": 260.0})
-            ctx.save()
-            ctx.translate(pos_clk["x"], pos_clk["y"])
             scale_mult = cfg["scale"] * (cfg["clock_scale"] if independent_scales else 1.0)
             clk_w = int(float(getattr(self.theme, "clock_base_width", 430.0)) * scale_mult)
             clk_h = int(float(getattr(self.theme, "clock_base_height", 100.0)) * scale_mult)
-            try:
-                self.theme.draw_clock(ctx, clk_w, clk_h, cfg, self._time_data)
-            except Exception as exc:
-                self._log_paint_error("draw_clock", exc)
-            ctx.restore()
+            clock_cfg = self._make_component_cfg(cfg, scale_mult)
+
+            def _draw_clk(c: Any) -> None:
+                c.save()
+                c.translate(pos_clk["x"], pos_clk["y"])
+                try:
+                    self.theme.draw_clock(c, clk_w, clk_h, clock_cfg, self._time_data)
+                except Exception as exc:
+                    self._log_paint_error("draw_clock", exc)
+                c.restore()
+
+            if depth_active and cfg["depth_clock"]:
+                self._composite_masked_layer(
+                    self._static_surface, _draw_clk, text_shadow=text_shadow, is_dragging=is_dragging
+                )
+            else:
+                _draw_clk(ctx)
             self.drag.update_bbox("clock", float(clk_w), float(clk_h))
 
         if cfg["date_enabled"]:
             pos_dt = self.drag.components.get("date", {"x": 468.0, "y": 370.0})
-            ctx.save()
-            ctx.translate(pos_dt["x"], pos_dt["y"])
             scale_mult = cfg["scale"] * (cfg["date_scale"] if independent_scales else 1.0)
             dt_w = int(float(getattr(self.theme, "date_base_width", 430.0)) * scale_mult)
             dt_h = int(float(getattr(self.theme, "date_base_height", 95.0)) * scale_mult)
-            try:
-                self.theme.draw_date(ctx, dt_w, dt_h, cfg, self._time_data)
-            except Exception as exc:
-                self._log_paint_error("draw_date", exc)
-            ctx.restore()
+            date_cfg = self._make_component_cfg(cfg, scale_mult)
+
+            def _draw_dt(c: Any) -> None:
+                c.save()
+                c.translate(pos_dt["x"], pos_dt["y"])
+                try:
+                    self.theme.draw_date(c, dt_w, dt_h, date_cfg, self._time_data)
+                except Exception as exc:
+                    self._log_paint_error("draw_date", exc)
+                c.restore()
+
+            if depth_active and cfg["depth_date"]:
+                self._composite_masked_layer(
+                    self._static_surface, _draw_dt, text_shadow=text_shadow, is_dragging=is_dragging
+                )
+            else:
+                _draw_dt(ctx)
             self.drag.update_bbox("date", float(dt_w), float(dt_h))
 
         _pv, vis_w, vis_h, vis_dirty = self._compute_vis_geom(cfg)
@@ -776,31 +888,36 @@ class WinDesktopCanvasWindow(QWidget):
         self._vis_dirty_rect = vis_dirty
         self.drag.update_bbox("visualizer", float(vis_w), float(vis_h))
 
+        depth_active = self._depth_mask.sync_from_config(cfg, self.width, self.height)
+        self._depth_key = self._build_depth_key(cfg)
+        vis_scale_mult = cfg["scale"] * (cfg["visualizer_scale"] if cfg["independent_scales"] else 1.0)
+        vis_cfg = self._make_component_cfg(cfg, vis_scale_mult)
+
         max_render_bar = float(np.max(self._render_bars))
         if cfg["visualizer_enabled"] and max_render_bar > 0.001 and dirty.intersects(vis_dirty):
-            self._ctx.save()
-            self._ctx.rectangle(dirty.x(), dirty.y(), dirty.width(), dirty.height())
-            self._ctx.clip()
-            self._ctx.translate(pos_vis["x"], pos_vis["y"])
-            try:
-                self.theme.draw_visualizer(self._ctx, vis_w, vis_h, cfg, self._render_bars)
-            except Exception as exc:
-                self._log_paint_error("draw_visualizer", exc)
-            self._ctx.restore()
+            clip_t = (dirty.x(), dirty.y(), dirty.width(), dirty.height())
 
-        # Depth Effect foreground mask (OPERATOR_DEST_OUT) — applied to widgets BEFORE edit handles.
-        # Softens to ~0.40 alpha while actively dragging so widgets stay visible behind subjects.
-        self._depth_mask.sync_from_config(cfg, self.width, self.height)
-        self._depth_key = self._build_depth_key(cfg)
-        if self._depth_mask.is_active:
-            try:
-                self._depth_mask.apply(
-                    self._ctx,
+            def _draw_vis(c: Any) -> None:
+                c.save()
+                c.rectangle(*clip_t)
+                c.clip()
+                c.translate(pos_vis["x"], pos_vis["y"])
+                try:
+                    self.theme.draw_visualizer(c, vis_w, vis_h, vis_cfg, self._render_bars)
+                except Exception as exc:
+                    self._log_paint_error("draw_visualizer", exc)
+                c.restore()
+
+            if depth_active and cfg["depth_visualizer"]:
+                self._composite_masked_layer(
+                    self._shared_surface,
+                    _draw_vis,
+                    text_shadow=bool(cfg.get("text_shadow", True)),
                     is_dragging=self.drag.is_dragging(),
-                    clip_rect=(dirty.x(), dirty.y(), dirty.width(), dirty.height()),
+                    clip_rect=clip_t,
                 )
-            except Exception as exc:
-                self._log_paint_error("depth_mask", exc)
+            else:
+                _draw_vis(self._ctx)
 
         # Drag overlay only when in edit mode (drawn AFTER DEST_OUT so handles stay visible)
         if self._edit_mode:
