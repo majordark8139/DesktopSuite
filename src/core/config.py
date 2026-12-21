@@ -128,13 +128,13 @@ DEFAULTS: dict[str, Any] = {
         # Font family used for clock and date labels.
         "font_family": "Sans",
 
-        # Master canvas scale multiplier (0.5 to 2.5).
+        # Master canvas scale multiplier (0.2 to 4.0).
         "scale": 1.0,
 
         # Subtle dark drop shadow behind clock/date text for legibility on bright video frames.
         "text_shadow": True,
 
-        # Independent element scaling toggle and individual scale multipliers (0.4 to 3.0).
+        # Independent element scaling toggle and individual scale multipliers (0.2 to 5.0).
         "independent_scales": False,
         "clock_scale": 1.0,
         "date_scale": 1.0,
@@ -142,6 +142,17 @@ DEFAULTS: dict[str, Any] = {
 
         # Audio visualizer intensity multiplier (0.1 to 2.0).
         "visualizer_intensity": 0.65,
+
+        # Depth effect (iOS/Android-style foreground occlusion via Cairo DEST_OUT).
+        "depth_enabled": False,
+        "depth_mask_path": "",
+        "depth_cutoff": 128,
+        "depth_feather": 6,
+        "depth_strength": 1.0,
+        "depth_invert": False,
+        "depth_clock": True,
+        "depth_date": False,
+        "depth_visualizer": False,
     },
 
     # ------------------------------------------------------------------ #
@@ -177,7 +188,6 @@ DEFAULTS: dict[str, Any] = {
         "quit_shortcut": "Disabled",
     },
 }
-
 
 # ---------------------------------------------------------------------------
 # ConfigManager
@@ -353,7 +363,6 @@ class ConfigManager:
                 pass
             raise
 
-
 # ---------------------------------------------------------------------------
 # Utility
 # ---------------------------------------------------------------------------
@@ -376,7 +385,6 @@ def _deep_merge(base: dict, override: dict) -> None:
             _deep_merge(base[key], value)
         else:
             base[key] = value
-
 
 # ---------------------------------------------------------------------------
 # Quick self-test

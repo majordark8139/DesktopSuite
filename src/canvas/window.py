@@ -56,11 +56,11 @@ import ctypes.util
 import cairo
 import numpy as np
 
+from src.canvas.depth_mask import DepthMaskManager
 from src.core.fonts import register_bundled_fonts
 register_bundled_fonts()
 
 log = logging.getLogger(__name__)
-
 
 def _raise_x11_window(xid: int) -> bool:
     """Raise the window to the top of its current stack layer in X11."""
@@ -84,7 +84,6 @@ def _raise_x11_window(xid: int) -> bool:
         log.debug("XRaiseWindow failed for xid %s: %s", xid, exc)
         return False
 
-
 # Frame period for the visualizer animation loop (~30 FPS).
 _ANIM_INTERVAL_MS: int = 33
 
@@ -92,7 +91,6 @@ _ANIM_INTERVAL_MS: int = 33
 _ATTACK_COEFF: float = 0.46    # reference: += (target - current) * 0.46
 _DECAY_COEFF:  float = 0.83    # reference: current * 0.83
 _DECAY_FLOOR:  float = 0.25    # reference: - 0.25
-
 
 class DesktopCanvasWindow(Gtk.Window):
     """
@@ -127,6 +125,9 @@ class DesktopCanvasWindow(Gtk.Window):
 
         # Canvas config shortcut.
         self._ccfg: dict = self._cfg.get("canvas") or {}
+
+        # Depth effect mask manager (stride-safe FORMAT_A8 + DEST_OUT).
+        self._depth_mask = DepthMaskManager()
 
         # Time snapshot updated by the 1 Hz timer.
         from src.themes.base import TimeData
@@ -282,7 +283,8 @@ class DesktopCanvasWindow(Gtk.Window):
         3. draw_clock (if enabled).
         4. draw_date (if enabled).
         5. draw_visualizer (if enabled and audio running).
-        6. draw_overlay (bounding boxes when in edit mode).
+        6. Depth Effect mask (OPERATOR_DEST_OUT with drag-preview alpha).
+        7. draw_overlay (edit bounding boxes & handles — drawn AFTER DEST_OUT).
         """
         alloc = widget.get_allocation()
         w, h  = alloc.width, alloc.height
@@ -312,42 +314,83 @@ class DesktopCanvasWindow(Gtk.Window):
             vis_scale = master_scale
 
         # 3 — Clock.
+        depth_active = self._depth_mask.sync_from_config(ccfg, w, h)
+        is_dragging = self._drag.is_dragging()
+        apply_clock_depth = depth_active and bool(ccfg.get("depth_clock", True))
+        apply_date_depth = depth_active and bool(ccfg.get("depth_date", False))
+        apply_vis_depth = depth_active and bool(ccfg.get("depth_visualizer", False))
+
         if ccfg.get("clock_enabled", True):
-            clock_cfg = {**ccfg, "scale": clock_scale}
+            clock_cfg = {
+                **ccfg,
+                "scale": clock_scale,
+                "independent_scales": False,
+                "clock_scale": 1.0,
+                "date_scale": 1.0,
+                "visualizer_scale": 1.0,
+            }
             pos = self._drag.components.get("clock", {"x": 468, "y": 260})
             base_clk_w = float(getattr(self._theme, "clock_base_width", 430.0))
             base_clk_h = float(getattr(self._theme, "clock_base_height", 100.0))
             clk_w = int(base_clk_w * clock_scale)
             clk_h = int(base_clk_h * clock_scale)
+            if apply_clock_depth:
+                ctx.push_group()
             ctx.save()
             ctx.translate(pos["x"], pos["y"])
             self._theme.draw_clock(ctx, clk_w, clk_h, clock_cfg, self._time_data)
             ctx.restore()
+            if apply_clock_depth:
+                self._depth_mask.apply(ctx, is_dragging=is_dragging)
+                ctx.pop_group_to_source()
+                ctx.paint()
             self._drag.update_bbox("clock", float(clk_w), float(clk_h))
 
         # 4 — Date.
         if ccfg.get("date_enabled", True):
-            date_cfg = {**ccfg, "scale": date_scale}
+            date_cfg = {
+                **ccfg,
+                "scale": date_scale,
+                "independent_scales": False,
+                "clock_scale": 1.0,
+                "date_scale": 1.0,
+                "visualizer_scale": 1.0,
+            }
             pos = self._drag.components.get("date", {"x": 468, "y": 370})
             base_dt_w = float(getattr(self._theme, "date_base_width", 430.0))
             base_dt_h = float(getattr(self._theme, "date_base_height", 95.0))
             dt_w = int(base_dt_w * date_scale)
             dt_h = int(base_dt_h * date_scale)
+            if apply_date_depth:
+                ctx.push_group()
             ctx.save()
             ctx.translate(pos["x"], pos["y"])
             self._theme.draw_date(ctx, dt_w, dt_h, date_cfg, self._time_data)
             ctx.restore()
+            if apply_date_depth:
+                self._depth_mask.apply(ctx, is_dragging=is_dragging)
+                ctx.pop_group_to_source()
+                ctx.paint()
             self._drag.update_bbox("date", float(dt_w), float(dt_h))
 
         # 5 — Visualizer.
         if ccfg.get("visualizer_enabled", True) and self._audio is not None:
-            vis_cfg = {**ccfg, "scale": vis_scale}
+            vis_cfg = {
+                **ccfg,
+                "scale": vis_scale,
+                "independent_scales": False,
+                "clock_scale": 1.0,
+                "date_scale": 1.0,
+                "visualizer_scale": 1.0,
+            }
             pos = self._drag.components.get("visualizer", {"x": 468, "y": 410})
             base_vis_w = float(getattr(self._theme, "vis_base_width", 430.0))
             base_vis_h = getattr(self._theme, "vis_base_height", None)
             vis_w = int(base_vis_w * vis_scale)
             vis_h = int(float(base_vis_h) * vis_scale) if base_vis_h is not None else self._get_visualizer_height(vis_scale)
 
+            if apply_vis_depth:
+                ctx.push_group()
             ctx.save()
             ctx.translate(pos["x"], pos["y"])
             # Normalise pixel bar heights back to [0,1] for the theme.
@@ -357,11 +400,15 @@ class DesktopCanvasWindow(Gtk.Window):
             )
             self._theme.draw_visualizer(ctx, vis_w, vis_h, vis_cfg, norm_bars)
             ctx.restore()
+            if apply_vis_depth:
+                self._depth_mask.apply(ctx, is_dragging=is_dragging)
+                ctx.pop_group_to_source()
+                ctx.paint()
 
             # Update bounding box so DragController hit-testing is accurate.
             self._drag.update_bbox("visualizer", float(vis_w), float(vis_h))
 
-        # 6 — Edit-mode overlay.
+        # 6 — Edit-mode overlay (painted AFTER DEST_OUT so handles never disappear).
         self._drag.draw_overlay(ctx)
 
     # ------------------------------------------------------------------
@@ -465,7 +512,6 @@ class DesktopCanvasWindow(Gtk.Window):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"DesktopCanvasWindow(theme={self._theme!r})"
-
 
 # ---------------------------------------------------------------------------
 # Self-test block

@@ -1,10 +1,13 @@
 """
 src.wallpaper.ipc
 =================
-Lightweight Unix-domain-socket client for the mpv JSON IPC server.
+Lightweight IPC client for the mpv JSON IPC server.
 
-The daemon exposes a socket at ``/tmp/mpv-livewal.sock``.  This module
-replaces the ``socat`` one-liners from ``daemon_current.sh``::
+On POSIX (Linux Mint), the daemon exposes a Unix domain socket at
+``/tmp/mpv-livewal.sock``. On Windows, named pipes (``\\\\.\\pipe\\...``)
+are also supported transparently.
+
+This module replaces the ``socat`` one-liners from ``daemon_current.sh``::
 
     echo '{ "command": ["set_property", "pause", true] }' | socat - "$SOCK"
 
@@ -25,11 +28,13 @@ Reference
 
 from __future__ import annotations
 
-import json
-import socket
-import os
 import errno
+import json
 import logging
+import os
+import socket
+import sys
+from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -40,24 +45,29 @@ MPV_SOCKET: str = "/tmp/mpv-livewal.sock"
 # Maximum seconds to wait for a connect or response.
 _TIMEOUT: float = 1.0
 
-# Maximum bytes to read back from a single command response.
+# Longer default timeout for synchronous framebuffer readback + PNG encoding.
+_SCREENSHOT_TIMEOUT: float = 5.0
+
+# Maximum bytes to read back per recv() call.
 _RECV_SIZE: int = 4096
 
+# Valid modes accepted by mpv's ``screenshot-to-file`` command.
+_VALID_SCREENSHOT_MODES: frozenset[str] = frozenset({"window", "video", "subtitles"})
 
 class MpvIPC:
     """
-    Stateless client for mpv's Unix-domain-socket JSON IPC interface.
+    Stateless client for mpv's JSON IPC interface.
 
-    Every public method opens a fresh socket connection, sends one JSON
-    command, optionally reads the response, then closes the connection.
-    This mirrors what the reference daemon does with ``socat``.
+    Every public method opens a fresh connection, sends one JSON command,
+    reads the command response, then closes the connection.
 
     Parameters
     ----------
     socket_path:
-        Path to the mpv IPC socket.  Defaults to ``/tmp/mpv-livewal.sock``.
+        Path to the mpv IPC socket (or Windows named pipe).
+        Defaults to ``/tmp/mpv-livewal.sock``.
     timeout:
-        Connect and read timeout in seconds.
+        Default connect and read timeout in seconds.
     """
 
     def __init__(
@@ -72,7 +82,11 @@ class MpvIPC:
     # Core send / receive
     # ------------------------------------------------------------------
 
-    def send_command(self, cmd_list: list[Any]) -> dict | None:
+    def send_command(
+        self,
+        cmd_list: list[Any],
+        timeout: float | None = None,
+    ) -> dict | None:
         """
         Send a JSON IPC command and return the parsed response dict.
 
@@ -81,42 +95,44 @@ class MpvIPC:
         cmd_list:
             The value of the ``"command"`` key, e.g.
             ``["set_property", "pause", True]``.
+        timeout:
+            Optional per-command timeout override in seconds.
 
         Returns
         -------
         dict
             The parsed mpv JSON response, or ``None`` on any error
             (socket missing, timeout, decode error, …).
-
-        Examples
-        --------
-        ::
-
-            ipc.send_command(["set_property", "pause", True])
-            ipc.send_command(["get_property", "playback-time"])
         """
         payload = json.dumps({"command": cmd_list}) + "\n"
-        return self._send_raw(payload.encode())
+        return self._send_raw(payload.encode("utf-8"), timeout=timeout)
 
-    def _send_raw(self, data: bytes) -> dict | None:
-        """Open a fresh socket, write *data*, read one response line."""
+    def _send_raw(
+        self,
+        data: bytes,
+        timeout: float | None = None,
+    ) -> dict | None:
+        """Open a fresh IPC connection, write *data*, and read the reply JSON."""
+        eff_timeout = self.timeout if timeout is None else float(timeout)
+
+        if sys.platform == "win32" and self.socket_path.startswith("\\\\.\\pipe\\"):
+            return self._send_raw_win_pipe(data)
+
         if not os.path.exists(self.socket_path):
             log.debug("IPC socket not found: %s", self.socket_path)
             return None
 
+        if not hasattr(socket, "AF_UNIX"):
+            log.debug("AF_UNIX not available on this platform")
+            return None
+
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
+            sock.settimeout(eff_timeout)
             try:
                 sock.connect(self.socket_path)
                 sock.sendall(data)
-                # mpv writes one JSON object per line; read until newline.
-                response = b""
-                while b"\n" not in response:
-                    chunk = sock.recv(_RECV_SIZE)
-                    if not chunk:
-                        break
-                    response += chunk
+                return self._read_response_from_socket(sock)
             finally:
                 sock.close()
         except OSError as exc:
@@ -127,15 +143,62 @@ class MpvIPC:
                 log.warning("IPC send error (%s): %s", type(exc).__name__, exc)
             return None
 
-        # Parse the first complete JSON line.
-        line = response.split(b"\n")[0].strip()
-        if not line:
-            return None
+    def _read_response_from_socket(self, sock: socket.socket) -> dict | None:
+        """
+        Read newline-delimited JSON objects from *sock*, skipping any async
+        mpv ``event`` notifications until the command response arrives.
+        """
+        buf = b""
+        first_valid: dict | None = None
+        for _ in range(32):
+            while b"\n" not in buf:
+                chunk = sock.recv(_RECV_SIZE)
+                if not chunk:
+                    break
+                buf += chunk
+
+            if not buf:
+                break
+
+            line, _, buf = buf.partition(b"\n")
+            line = line.strip()
+            if not line:
+                continue
+
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                log.debug("IPC response parse error: %s — raw: %r", exc, line)
+                return first_valid
+
+            if isinstance(parsed, dict):
+                if first_valid is None:
+                    first_valid = parsed
+                # Command responses always contain an "error" key; skip pure events.
+                if "error" in parsed or "event" not in parsed:
+                    return parsed
+        return first_valid
+
+    def _send_raw_win_pipe(self, data: bytes) -> dict | None:
+        """Send one JSON command over a Windows named pipe (``\\\\.\\pipe\\...``)."""
         try:
-            return json.loads(line)
-        except json.JSONDecodeError as exc:
-            log.debug("IPC response parse error: %s — raw: %r", exc, line)
+            with open(self.socket_path, "r+b", buffering=0) as pipe:
+                pipe.write(data)
+                pipe.flush()
+                for _ in range(32):
+                    line = pipe.readline()
+                    if not line:
+                        return None
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict) and ("error" in parsed or "event" not in parsed):
+                        return parsed
+        except (OSError, json.JSONDecodeError) as exc:
+            log.debug("Windows named pipe IPC error (%s): %s", self.socket_path, exc)
             return None
+        return None
 
     # ------------------------------------------------------------------
     # Convenience wrappers (mirror daemon socat one-liners)
@@ -145,23 +208,13 @@ class MpvIPC:
         """
         Tell mpv to pause playback.
 
-        Equivalent to::
-
-            echo '{"command":["set_property","pause",true]}' | socat - "$SOCK"
-
         Returns ``True`` if the command was accepted (no socket error).
         """
         result = self.send_command(["set_property", "pause", True])
         return result is not None
 
     def resume(self) -> bool:
-        """
-        Tell mpv to resume playback.
-
-        Equivalent to::
-
-            echo '{"command":["set_property","pause",false]}' | socat - "$SOCK"
-        """
+        """Tell mpv to resume playback."""
         result = self.send_command(["set_property", "pause", False])
         return result is not None
 
@@ -202,6 +255,59 @@ class MpvIPC:
             return result.get("data")
         return None
 
+    def screenshot_to_file(
+        self,
+        path: str | os.PathLike[str],
+        mode: str = "window",
+        timeout: float | None = None,
+    ) -> bool:
+        """
+        Capture the currently rendered mpv frame to *path* via
+        ``screenshot-to-file``.
+
+        Using ``mode="window"`` (the default) preserves mpv's exact panscan,
+        aspect-fill crop, and monitor scaling so generated depth masks align
+        1:1 with the live wallpaper.
+
+        Parameters
+        ----------
+        path:
+            Destination image path (e.g. ``/tmp/mpv_frame.png``). Parent
+            directories are created automatically if missing.
+        mode:
+            mpv screenshot mode: ``"window"``, ``"video"``, or ``"subtitles"``.
+        timeout:
+            Optional IPC timeout in seconds (defaults to at least 5.0 s).
+
+        Returns
+        -------
+        bool
+            ``True`` if mpv acknowledged ``"error": "success"``.
+        """
+        clean_mode = (mode or "window").strip().lower()
+        if clean_mode not in _VALID_SCREENSHOT_MODES:
+            raise ValueError(
+                f"Unsupported mpv screenshot mode {mode!r}; "
+                f"expected one of {sorted(_VALID_SCREENSHOT_MODES)}"
+            )
+
+        dest = Path(os.fspath(path)).resolve()
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.warning("screenshot_to_file: could not create dir %s: %s", dest.parent, exc)
+            return False
+
+        eff_timeout = max(self.timeout, _SCREENSHOT_TIMEOUT) if timeout is None else float(timeout)
+        result = self.send_command(
+            ["screenshot-to-file", str(dest), clean_mode],
+            timeout=eff_timeout,
+        )
+        ok = result is not None and result.get("error") == "success"
+        if not ok:
+            log.debug("screenshot_to_file(%s, mode=%s) failed: %r", dest, clean_mode, result)
+        return ok
+
     def is_alive(self) -> bool:
         """
         Return ``True`` if the mpv socket exists *and* responds to a ping.
@@ -209,8 +315,9 @@ class MpvIPC:
         A socket file can linger on disk after an unclean shutdown; this
         method distinguishes a real live mpv from a stale socket file.
         """
-        if not os.path.exists(self.socket_path):
-            return False
+        if not (sys.platform == "win32" and self.socket_path.startswith("\\\\.\\pipe\\")):
+            if not os.path.exists(self.socket_path):
+                return False
         # Use get_property "pid" as a lightweight ping — mpv always responds.
         result = self.send_command(["get_property", "pid"])
         return result is not None and result.get("error") == "success"

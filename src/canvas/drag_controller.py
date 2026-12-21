@@ -58,7 +58,6 @@ _HANDLE_COLOR     = (1.0, 1.0, 1.0, 1.0)   # RGBA — white handles
 _LABEL_FONT_SIZE  = 11.0   # pt
 _LABEL_COLOR      = (1.0, 1.0, 1.0, 0.9)
 
-
 class DragController:
     """
     Manages drag-and-drop repositioning of the three canvas components.
@@ -133,12 +132,21 @@ class DragController:
             self.components[name]["h"] = h
 
     # ------------------------------------------------------------------
-    # Mode switching
+    # Mode & drag state queries
     # ------------------------------------------------------------------
 
     def is_edit_mode(self) -> bool:
         """Return ``True`` if edit/drag mode is active."""
         return self._edit_mode
+
+    def is_dragging(self) -> bool:
+        """Return ``True`` while a component is actively being dragged."""
+        return self._dragging is not None
+
+    @property
+    def dragging_component(self) -> Optional[str]:
+        """Return the name of the component currently being dragged, or ``None``."""
+        return self._dragging
 
     def set_edit_mode(self, enabled: bool) -> None:
         """
@@ -179,6 +187,8 @@ class DragController:
             self._drag_offset_y = event.y - comp["y"]
             log.debug("DragController: drag start %r offset=(%.0f,%.0f)",
                       hit, self._drag_offset_x, self._drag_offset_y)
+            if hasattr(widget, "queue_draw"):
+                widget.queue_draw()
             return True
         return False
 
@@ -217,6 +227,8 @@ class DragController:
         )
         self._dragging = None
         self.save_positions()
+        if hasattr(widget, "queue_draw"):
+            widget.queue_draw()
         return True
 
     # ------------------------------------------------------------------
@@ -228,7 +240,8 @@ class DragController:
         Draw bounding boxes and grab-handles for all components.
 
         Call this from the canvas ``"draw"`` signal handler **after** all
-        theme content has been painted, and **only** when in edit mode.
+        theme content (and any depth mask ``OPERATOR_DEST_OUT`` pass) has been
+        painted, and **only** when in edit mode.
         """
         if not self._edit_mode:
             return

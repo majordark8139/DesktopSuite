@@ -196,9 +196,23 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
 
 from src.core.fonts import register_bundled_fonts
+from src.wallpaper.depth_generator import (
+    DEFAULT_MODEL_FILENAME,
+    DEPTH_BIN_DIR,
+    DEPTH_MODELS_DIR,
+    DepthCancelledError,
+    DepthGenerationJob,
+    DepthGenerationResult,
+    DepthGenerator,
+    resolve_cli_binary,
+)
+from src.wallpaper.ipc import MpvIPC
+
 register_bundled_fonts()
 
 log = logging.getLogger(__name__)
+
+_STATIC_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
 
 # ---------------------------------------------------------------------------
 # Dark-theme CSS applied globally to the Control Center window
@@ -234,6 +248,10 @@ notebook tab:checked {
 .section-label {
     color: #89b4fa;
     font-weight: bold;
+    font-size: 11px;
+}
+.muted-label {
+    color: #a6adc8;
     font-size: 11px;
 }
 .status-active {
@@ -322,7 +340,6 @@ checkbutton check:checked {
     background-color: #89b4fa;
 }
 """
-
 
 # ===========================================================================
 # AppController — singleton subsystem holder
@@ -439,6 +456,8 @@ class AppController:
     def quit(self) -> None:
         """Clean shutdown of all subsystems then GTK main loop."""
         log.info("Desktop Suite shutting down …")
+        if self._cc_win is not None:
+            self._cc_win.cancel_pending_jobs()
         self.engine.stop()
         self.audio.stop()
         if Gtk.main_level() > 0:
@@ -460,6 +479,20 @@ class AppController:
         self.cfg.set("canvas.active_theme", theme_name)
         self.cfg.save()
 
+    def get_canvas_size(self) -> tuple[int, int]:
+        """Return active canvas (width, height), falling back to primary monitor."""
+        if self._canvas is not None:
+            alloc = self._canvas.get_allocation()
+            if alloc.width > 1 and alloc.height > 1:
+                return int(alloc.width), int(alloc.height)
+        try:
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            rect = monitor.get_geometry()
+            return int(rect.width), int(rect.height)
+        except Exception:
+            return 1366, 768
+
     # ------------------------------------------------------------------
     # Control Center
     # ------------------------------------------------------------------
@@ -474,7 +507,6 @@ class AppController:
     def _on_cc_close(self, window: Gtk.Window, event) -> bool:
         """Hide rather than destroy so re-opening is instant."""
         return window.hide_on_delete()
-
 
 # ===========================================================================
 # Tab 1 — Live Wallpaper
@@ -510,7 +542,6 @@ class WallpaperTab(Gtk.Box):
 
         # Status row
         status_row = Gtk.Box(spacing=8)
-        Gtk.Label(label="Status:").set_halign(Gtk.Align.START)
         lbl = Gtk.Label(label="Status:")
         lbl.set_halign(Gtk.Align.START)
         self._status_pill = Gtk.Label(label=" Stopped ")
@@ -816,7 +847,6 @@ class WallpaperTab(Gtk.Box):
             self._cfg.save()
             self._sc_status_lbl.set_text("No hotkey currently bound in XFCE")
 
-
 # ===========================================================================
 # Tab 2 — Clock & Canvas Studio
 # ===========================================================================
@@ -828,9 +858,16 @@ class CanvasTab(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._ctrl = ctrl
         self._cfg  = ctrl.cfg
+        self._depth_generator = DepthGenerator()
+        self._depth_job: Optional[DepthGenerationJob] = None
         self._building = True
         self._build()
         self._building = False
+
+    def cancel_depth_job(self) -> None:
+        """Cancel any active background depth-generation job cleanly."""
+        if self._depth_job is not None and not self._depth_job.done:
+            self._depth_job.cancel()
 
     def _build(self) -> None:
         scroll = Gtk.ScrolledWindow()
@@ -929,9 +966,9 @@ class CanvasTab(Gtk.Box):
             self._labeled("BG Opacity:", self._opacity_scale), False, False, 0
         )
 
-        # Master Scale slider
-        scale_val = float(self._cfg.get("canvas.scale") or 1.0)
-        adj_scale = Gtk.Adjustment(value=scale_val, lower=0.5, upper=2.5, step_increment=0.05)
+        # Master Scale slider (0.20x to 4.00x)
+        scale_val = max(0.2, min(4.0, float(self._cfg.get("canvas.scale") or 1.0)))
+        adj_scale = Gtk.Adjustment(value=scale_val, lower=0.2, upper=4.0, step_increment=0.05)
         self._scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_scale
         )
@@ -964,9 +1001,9 @@ class CanvasTab(Gtk.Box):
         indep_vbox.set_margin_bottom(6)
         indep_vbox.set_margin_start(16)
 
-        # Clock Scale slider (0.4x to 3.0x, step 0.05)
-        clk_sc = float(self._cfg.get("canvas.clock_scale") or 1.0)
-        adj_clk = Gtk.Adjustment(value=clk_sc, lower=0.4, upper=3.0, step_increment=0.05)
+        # Clock Scale slider (0.2x to 5.0x, step 0.05)
+        clk_sc = max(0.2, min(5.0, float(self._cfg.get("canvas.clock_scale") or 1.0)))
+        adj_clk = Gtk.Adjustment(value=clk_sc, lower=0.2, upper=5.0, step_increment=0.05)
         self._clock_scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_clk
         )
@@ -977,9 +1014,9 @@ class CanvasTab(Gtk.Box):
             self._labeled("Clock Scale:", self._clock_scale_slider), False, False, 0
         )
 
-        # Date Scale slider (0.4x to 3.0x, step 0.05)
-        dt_sc = float(self._cfg.get("canvas.date_scale") or 1.0)
-        adj_dt = Gtk.Adjustment(value=dt_sc, lower=0.4, upper=3.0, step_increment=0.05)
+        # Date Scale slider (0.2x to 5.0x, step 0.05)
+        dt_sc = max(0.2, min(5.0, float(self._cfg.get("canvas.date_scale") or 1.0)))
+        adj_dt = Gtk.Adjustment(value=dt_sc, lower=0.2, upper=5.0, step_increment=0.05)
         self._date_scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_dt
         )
@@ -990,9 +1027,9 @@ class CanvasTab(Gtk.Box):
             self._labeled("Date Scale:", self._date_scale_slider), False, False, 0
         )
 
-        # Visualizer Scale slider (0.4x to 3.0x, step 0.05)
-        vis_sc = float(self._cfg.get("canvas.visualizer_scale") or 1.0)
-        adj_vis_sc = Gtk.Adjustment(value=vis_sc, lower=0.4, upper=3.0, step_increment=0.05)
+        # Visualizer Scale slider (0.2x to 5.0x, step 0.05)
+        vis_sc = max(0.2, min(5.0, float(self._cfg.get("canvas.visualizer_scale") or 1.0)))
+        adj_vis_sc = Gtk.Adjustment(value=vis_sc, lower=0.2, upper=5.0, step_increment=0.05)
         self._vis_scale_slider = Gtk.Scale(
             orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_vis_sc
         )
@@ -1020,6 +1057,126 @@ class CanvasTab(Gtk.Box):
         )
 
         vbox.pack_start(app_card, False, False, 0)
+
+        # ── Depth Effect (Foreground Occlusion) ────────────────────────
+        vbox.pack_start(self._section("Depth Effect (Foreground Occlusion)"), False, False, 8)
+        depth_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        depth_card.get_style_context().add_class("card")
+
+        depth_desc = Gtk.Label(
+            label="Tuck the clock, date, and visualizer cleanly behind mountains, cars, "
+                  "or foreground subjects using a cached depth map or custom PNG mask.",
+            xalign=0,
+        )
+        depth_desc.set_line_wrap(True)
+        depth_desc.get_style_context().add_class("muted-label")
+        depth_card.pack_start(depth_desc, False, False, 0)
+
+        # Enable Depth Effect toggle
+        self._depth_enabled_chk = Gtk.CheckButton(label="Enable Depth Effect")
+        self._depth_enabled_chk.set_active(bool(self._cfg.get("canvas.depth_enabled", False)))
+        self._depth_enabled_chk.connect("toggled", lambda c: self._toggle_canvas("depth_enabled", c))
+        depth_card.pack_start(self._depth_enabled_chk, False, False, 0)
+
+        # Active mask label
+        cur_mask = str(self._cfg.get("canvas.depth_mask_path") or "")
+        mask_name = Path(cur_mask).name if cur_mask else "None loaded"
+        self._depth_mask_lbl = Gtk.Label(label=mask_name, xalign=0)
+        self._depth_mask_lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        self._depth_mask_lbl.set_tooltip_text(cur_mask)
+        self._depth_mask_lbl.get_style_context().add_class("muted-label")
+        depth_card.pack_start(self._labeled("Active Mask:", self._depth_mask_lbl), False, False, 0)
+
+        # Action buttons row (Generate Depth Map + Import Custom Mask)
+        depth_btn_row = Gtk.Box(spacing=8)
+        self._btn_depth_gen = Gtk.Button(label="✨  Generate Depth Map")
+        self._btn_depth_gen.get_style_context().add_class("btn-primary")
+        self._btn_depth_gen.connect("clicked", self._on_generate_depth)
+
+        self._btn_depth_import = Gtk.Button(label="Import Custom Mask / Depth Map…")
+        self._btn_depth_import.connect("clicked", self._on_import_depth_mask)
+
+        depth_btn_row.pack_start(self._btn_depth_gen, True, True, 0)
+        depth_btn_row.pack_start(self._btn_depth_import, True, True, 0)
+        depth_card.pack_start(depth_btn_row, False, False, 0)
+
+        # Status / progress label
+        self._depth_status_lbl = Gtk.Label(
+            label="Ready — generate from active wallpaper or import any PNG mask.",
+            xalign=0,
+        )
+        self._depth_status_lbl.set_line_wrap(True)
+        self._depth_status_lbl.get_style_context().add_class("muted-label")
+        depth_card.pack_start(self._depth_status_lbl, False, False, 0)
+
+        # Per-widget depth target toggles
+        depth_tgt_row = Gtk.Box(spacing=10)
+        self._depth_clock_chk = Gtk.CheckButton(label="Clock")
+        self._depth_clock_chk.set_active(bool(self._cfg.get("canvas.depth_clock", True)))
+        self._depth_clock_chk.connect("toggled", lambda c: self._toggle_canvas("depth_clock", c))
+        self._depth_date_chk = Gtk.CheckButton(label="Date")
+        self._depth_date_chk.set_active(bool(self._cfg.get("canvas.depth_date", False)))
+        self._depth_date_chk.connect("toggled", lambda c: self._toggle_canvas("depth_date", c))
+        self._depth_vis_chk = Gtk.CheckButton(label="Visualizer")
+        self._depth_vis_chk.set_active(bool(self._cfg.get("canvas.depth_visualizer", False)))
+        self._depth_vis_chk.connect("toggled", lambda c: self._toggle_canvas("depth_visualizer", c))
+        depth_tgt_row.pack_start(self._depth_clock_chk, False, False, 0)
+        depth_tgt_row.pack_start(self._depth_date_chk, False, False, 0)
+        depth_tgt_row.pack_start(self._depth_vis_chk, False, False, 0)
+        depth_card.pack_start(self._labeled("Apply To:", depth_tgt_row), False, False, 0)
+
+        # Depth Cutoff slider (0 - 255)
+        raw_cutoff = self._cfg.get("canvas.depth_cutoff")
+        cutoff_val = int(round(float(raw_cutoff))) if raw_cutoff is not None else 128
+        cutoff_val = max(0, min(255, cutoff_val))
+        adj_cut = Gtk.Adjustment(value=cutoff_val, lower=0, upper=255, step_increment=1)
+        self._depth_cutoff_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_cut
+        )
+        self._depth_cutoff_scale.set_digits(0)
+        self._depth_cutoff_scale.set_hexpand(True)
+        self._depth_cutoff_scale.connect("value-changed", self._on_depth_cutoff)
+        depth_card.pack_start(
+            self._labeled("Depth Cutoff:", self._depth_cutoff_scale), False, False, 0
+        )
+
+        # Edge Feather slider (0 - 30)
+        raw_feather = self._cfg.get("canvas.depth_feather")
+        feather_val = int(round(float(raw_feather))) if raw_feather is not None else 6
+        feather_val = max(0, min(30, feather_val))
+        adj_fea = Gtk.Adjustment(value=feather_val, lower=0, upper=30, step_increment=1)
+        self._depth_feather_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_fea
+        )
+        self._depth_feather_scale.set_digits(0)
+        self._depth_feather_scale.set_hexpand(True)
+        self._depth_feather_scale.connect("value-changed", self._on_depth_feather)
+        depth_card.pack_start(
+            self._labeled("Edge Feather:", self._depth_feather_scale), False, False, 0
+        )
+
+        # Mask Strength slider (0 - 100%)
+        raw_strength = self._cfg.get("canvas.depth_strength")
+        strength_pct = int(round(float(raw_strength) * 100.0)) if raw_strength is not None else 100
+        strength_pct = max(0, min(100, strength_pct))
+        adj_str = Gtk.Adjustment(value=strength_pct, lower=0, upper=100, step_increment=1)
+        self._depth_strength_scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj_str
+        )
+        self._depth_strength_scale.set_digits(0)
+        self._depth_strength_scale.set_hexpand(True)
+        self._depth_strength_scale.connect("value-changed", self._on_depth_strength)
+        depth_card.pack_start(
+            self._labeled("Mask Strength (%):", self._depth_strength_scale), False, False, 0
+        )
+
+        # Invert Depth checkbox
+        self._depth_invert_chk = Gtk.CheckButton(label="Invert Depth Polarity")
+        self._depth_invert_chk.set_active(bool(self._cfg.get("canvas.depth_invert", False)))
+        self._depth_invert_chk.connect("toggled", lambda c: self._toggle_canvas("depth_invert", c))
+        depth_card.pack_start(self._depth_invert_chk, False, False, 0)
+
+        vbox.pack_start(depth_card, False, False, 0)
 
         # ── Drag / Position editor ─────────────────────────────────────
         vbox.pack_start(self._section("Component Positions"), False, False, 8)
@@ -1053,10 +1210,23 @@ class CanvasTab(Gtk.Box):
     def _labeled(self, label: str, widget: Gtk.Widget) -> Gtk.Box:
         row = Gtk.Box(spacing=8)
         lbl = Gtk.Label(label=label, xalign=0)
-        lbl.set_size_request(120, -1)
+        lbl.set_size_request(128, -1)
         row.pack_start(lbl, False, False, 0)
         row.pack_start(widget, True, True, 0)
         return row
+
+    def _set_depth_gen_running_ui(self, running: bool) -> None:
+        ctx = self._btn_depth_gen.get_style_context()
+        if running:
+            self._btn_depth_gen.set_label("■  Cancel Generation")
+            ctx.remove_class("btn-primary")
+            ctx.add_class("btn-danger")
+            self._btn_depth_import.set_sensitive(False)
+        else:
+            self._btn_depth_gen.set_label("✨  Generate Depth Map")
+            ctx.remove_class("btn-danger")
+            ctx.add_class("btn-primary")
+            self._btn_depth_import.set_sensitive(True)
 
     # ------------------------------------------------------------------
     # Callbacks
@@ -1140,6 +1310,188 @@ class CanvasTab(Gtk.Box):
             self._ctrl.audio.set_intensity(val)
             self._ctrl.redraw_canvas()
 
+    def _on_depth_cutoff(self, scale: Gtk.Scale) -> None:
+        val = int(round(scale.get_value()))
+        self._cfg.set("canvas.depth_cutoff", val)
+        if not self._building:
+            self._cfg.save()
+            self._ctrl.redraw_canvas()
+
+    def _on_depth_feather(self, scale: Gtk.Scale) -> None:
+        val = int(round(scale.get_value()))
+        self._cfg.set("canvas.depth_feather", val)
+        if not self._building:
+            self._cfg.save()
+            self._ctrl.redraw_canvas()
+
+    def _on_depth_strength(self, scale: Gtk.Scale) -> None:
+        val = round(scale.get_value() / 100.0, 3)
+        self._cfg.set("canvas.depth_strength", val)
+        if not self._building:
+            self._cfg.save()
+            self._ctrl.redraw_canvas()
+
+    def _on_import_depth_mask(self, _btn: Gtk.Button) -> None:
+        parent = self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None
+        dialog = Gtk.FileChooserDialog(
+            title="Select Depth Map or Foreground Mask Image",
+            parent=parent,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OPEN, Gtk.ResponseType.OK,
+        )
+        filt = Gtk.FileFilter()
+        filt.set_name("Images (PNG, JPG, WebP, BMP)")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"):
+            filt.add_pattern(pat)
+        dialog.add_filter(filt)
+
+        resp = dialog.run()
+        path = dialog.get_filename() if resp == Gtk.ResponseType.OK else None
+        dialog.destroy()
+
+        if not path:
+            return
+
+        self._depth_mask_lbl.set_text(Path(path).name)
+        self._depth_mask_lbl.set_tooltip_text(path)
+        self._depth_status_lbl.set_text(f"Loaded custom mask: {Path(path).name}")
+
+        self._cfg.set("canvas.depth_mask_path", path)
+        self._cfg.set("canvas.depth_enabled", True)
+        self._cfg.save()
+
+        self._building = True
+        self._depth_enabled_chk.set_active(True)
+        self._building = False
+        self._ctrl.redraw_canvas()
+
+    def _on_generate_depth(self, _btn: Gtk.Button) -> None:
+        if self._depth_job is not None and not self._depth_job.done:
+            self._depth_job.cancel()
+            self._depth_status_lbl.set_text("Cancelling depth generation…")
+            return
+
+        parent = self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None
+        wp_path = str(self._cfg.get("wallpaper.video_path") or "")
+        mpv_ipc = getattr(self._ctrl.engine, "ipc", None) or MpvIPC()
+        engine_alive = bool(self._ctrl.engine.is_running and mpv_ipc.is_alive())
+        frame_path: Optional[str] = None
+
+        if not engine_alive:
+            if wp_path and Path(wp_path).is_file() and Path(wp_path).suffix.lower() in _STATIC_IMAGE_EXTS:
+                frame_path = wp_path
+            else:
+                dlg = Gtk.MessageDialog(
+                    transient_for=parent,
+                    flags=Gtk.DialogFlags.MODAL,
+                    message_type=Gtk.MessageType.INFO,
+                    buttons=Gtk.ButtonsType.OK,
+                    text="Wallpaper Not Running",
+                )
+                dlg.format_secondary_text(
+                    "Start your live wallpaper first so DesktopSuite can capture an exact 1:1 cropped "
+                    "frame from mpv, or use 'Import Custom Mask / Depth Map…' to load any PNG directly."
+                )
+                dlg.run()
+                dlg.destroy()
+                return
+
+        cli_ready = resolve_cli_binary(DEPTH_BIN_DIR) is not None
+        model_ready = (DEPTH_MODELS_DIR / DEFAULT_MODEL_FILENAME).is_file()
+        if not (cli_ready and model_ready):
+            dlg = Gtk.MessageDialog(
+                transient_for=parent,
+                flags=Gtk.DialogFlags.MODAL,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text="Download Optional Depth Effect Add-on?",
+            )
+            dlg.format_secondary_text(
+                "Generating automatic depth maps requires the one-shot da3-cli binary and "
+                f"{DEFAULT_MODEL_FILENAME} (~30 MB total).\n\n"
+                "It runs once per wallpaper, caches the result to disk, and exits immediately "
+                "(0% runtime overhead).\n\nDownload and generate now?"
+            )
+            resp = dlg.run()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.YES:
+                return
+
+        canvas_w, canvas_h = self._ctrl.get_canvas_size()
+        key_path = wp_path or frame_path or "live_wallpaper"
+
+        self._set_depth_gen_running_ui(True)
+        self._depth_status_lbl.set_text("Starting depth map generation…")
+
+        self._depth_job = self._depth_generator.generate_async(
+            wallpaper_path=key_path,
+            canvas_width=canvas_w,
+            canvas_height=canvas_h,
+            mpv_ipc=mpv_ipc if frame_path is None else None,
+            frame_path=frame_path,
+            force=False,
+            auto_download=True,
+            on_progress=lambda stage, frac: GLib.idle_add(self._on_depth_progress_ui, stage, frac),
+            on_complete=lambda res: GLib.idle_add(self._on_depth_complete_ui, res),
+            on_error=lambda exc: GLib.idle_add(self._on_depth_error_ui, exc),
+        )
+
+    def _on_depth_progress_ui(self, stage: str, frac: float) -> bool:
+        pct = int(round(max(0.0, min(1.0, frac)) * 100.0))
+        self._depth_status_lbl.set_text(f"{stage} ({pct}%)")
+        return False
+
+    def _on_depth_complete_ui(self, res: DepthGenerationResult) -> bool:
+        self._set_depth_gen_running_ui(False)
+        self._depth_job = None
+
+        mask_str = str(res.mask_path)
+        self._depth_mask_lbl.set_text(res.mask_path.name)
+        self._depth_mask_lbl.set_tooltip_text(mask_str)
+        if res.from_cache:
+            self._depth_status_lbl.set_text("Loaded cached depth map (0% inference cost)")
+        else:
+            self._depth_status_lbl.set_text(f"Depth map ready ({res.elapsed_s:.1f}s, cached to disk)")
+
+        self._cfg.set("canvas.depth_mask_path", mask_str)
+        self._cfg.set("canvas.depth_enabled", True)
+        self._cfg.save()
+
+        self._building = True
+        self._depth_enabled_chk.set_active(True)
+        self._building = False
+        self._ctrl.redraw_canvas()
+        return False
+
+    def _on_depth_error_ui(self, exc: BaseException) -> bool:
+        self._set_depth_gen_running_ui(False)
+        self._depth_job = None
+
+        if isinstance(exc, DepthCancelledError):
+            self._depth_status_lbl.set_text("Depth map generation cancelled.")
+            return False
+
+        log.warning("Depth map generation failed: %s", exc)
+        self._depth_status_lbl.set_text(f"Failed: {exc}")
+        parent = self.get_toplevel() if isinstance(self.get_toplevel(), Gtk.Window) else None
+        dlg = Gtk.MessageDialog(
+            transient_for=parent,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK,
+            text="Depth Map Generation Failed",
+        )
+        dlg.format_secondary_text(
+            f"Could not generate depth map:\n\n{exc}\n\n"
+            "You can still test Depth Effect anytime using 'Import Custom Mask / Depth Map…'."
+        )
+        dlg.run()
+        dlg.destroy()
+        return False
+
     def _on_drag_toggle(self, btn: Gtk.ToggleButton) -> None:
         active = btn.get_active()
         if active:
@@ -1151,7 +1503,6 @@ class CanvasTab(Gtk.Box):
             btn.get_style_context().remove_class("btn-drag-lock")
             btn.get_style_context().add_class("btn-drag-unlock")
         self._ctrl.toggle_canvas_edit_mode()
-
 
 # ===========================================================================
 # Control Center Window
@@ -1195,17 +1546,20 @@ class ControlCenterWindow(Gtk.Window):
         notebook = Gtk.Notebook()
         notebook.set_tab_pos(Gtk.PositionType.TOP)
 
-        tab1 = WallpaperTab(ctrl)
+        self._tab_wp = WallpaperTab(ctrl)
         tab1_label = Gtk.Label(label="🎬  Live Wallpaper")
-        notebook.append_page(tab1, tab1_label)
+        notebook.append_page(self._tab_wp, tab1_label)
 
-        tab2 = CanvasTab(ctrl)
+        self._tab_cv = CanvasTab(ctrl)
         tab2_label = Gtk.Label(label="🕐  Clock & Canvas")
-        notebook.append_page(tab2, tab2_label)
+        notebook.append_page(self._tab_cv, tab2_label)
 
         self.add(notebook)
         self.show_all()
 
+    def cancel_pending_jobs(self) -> None:
+        """Cancel any active background jobs owned by Control Center tabs."""
+        self._tab_cv.cancel_depth_job()
 
 # ===========================================================================
 # System Tray
@@ -1278,7 +1632,6 @@ class SystemTray:
         else:
             self._ctrl.start_wallpaper()
 
-
 # ===========================================================================
 # Entry point
 # ===========================================================================
@@ -1312,7 +1665,6 @@ def _parse_args() -> argparse.Namespace:
         version="Desktop Suite 0.1.0",
     )
     return parser.parse_args()
-
 
 def main() -> None:
     # Ignore SIGHUP so terminal closures don't kill background process
@@ -1419,7 +1771,6 @@ def main() -> None:
     finally:
         ctrl.engine.stop()
         ctrl.audio.stop()
-
 
 if __name__ == "__main__":
     main()
