@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       da_ref:
-        description: "Git branch, tag, or commit of localai-org/depth-anything.cpp"
+        description: "Git branch, tag, or commit of localai-org/depth-anything.cpp (blank = default branch)"
         required: false
-        default: "main"
+        default: ""
         type: string
   push:
     tags:
@@ -17,7 +17,7 @@ permissions:
 
 env:
   DA_REPO: "https://github.com/localai-org/depth-anything.cpp.git"
-  DA_REF: ${{ github.event.inputs.da_ref || 'main' }}
+  DA_REF: ${{ github.event.inputs.da_ref || '' }}
 
 jobs:
   build-win7-x64:
@@ -44,7 +44,9 @@ jobs:
           set -euo pipefail
           git clone --recursive "$DA_REPO" depth-anything.cpp
           cd depth-anything.cpp
-          git checkout "$DA_REF"
+          if [ -n "$DA_REF" ]; then
+            git checkout "$DA_REF"
+          fi
           git submodule update --init --recursive
 
       - name: Configure CMake (Win7 x64, CPU-only, tinyBLAS AVX2)
@@ -135,7 +137,9 @@ jobs:
           set -euo pipefail
           git clone --recursive "$DA_REPO" depth-anything.cpp
           cd depth-anything.cpp
-          git checkout "$DA_REF"
+          if [ -n "$DA_REF" ]; then
+            git checkout "$DA_REF"
+          fi
           git submodule update --init --recursive
 
       - name: Configure CMake (Linux x64, CPU-only, tinyBLAS AVX2)
