@@ -69,7 +69,7 @@ jobs:
 
       - name: Run Headless Cairo Theme Verification on Windows
         run: |
-          python -m unittest discover tests
+          python -X faulthandler -u -m unittest discover -s tests -v
 
       - name: Generate Multi-Resolution Windows Icon
         shell: powershell
