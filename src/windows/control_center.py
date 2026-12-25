@@ -1031,10 +1031,10 @@ class ControlCenterWindow(QMainWindow):
         h_disp.addWidget(self._make_field_label("Display Mode:"))
         cb_disp = QComboBox()
         cb_disp.setMinimumWidth(0)
-        cb_disp.addItems(["Primary Monitor", "All Monitors (Duplicate)", "Span All Monitors"])
-        disp_map = {"primary": 0, "all": 1, "span": 2}
+        cb_disp.addItems(["Primary Monitor", "Secondary Monitor", "All Monitors (Duplicate)", "Span All Monitors"])
+        disp_map = {"primary": 0, "secondary": 1, "all": 2, "span": 3}
         cb_disp.setCurrentIndex(disp_map.get(self.cfg.get("wallpaper.display_mode", "primary"), 0))
-        cb_disp.currentIndexChanged.connect(lambda i: self._on_display_mode_changed(["primary", "all", "span"][i]))
+        cb_disp.currentIndexChanged.connect(lambda i: self._on_display_mode_changed(["primary", "secondary", "all", "span"][i]))
         h_disp.addWidget(cb_disp, 1)
         v_beh.addLayout(h_disp)
 

@@ -275,6 +275,20 @@ class TestWinWallpaperEngineCommands(unittest.TestCase):
         self.assertEqual(t_pri, [(1366, 0, 1920, 1080, True)])
         self.assertTrue(rgn_pri)
 
+        t_sec, rgn_sec = WinWallpaperEngine._resolve_monitor_targets(
+            workerw_rect, client_size, sys_size, display_mode="secondary", monitors=monitors
+        )
+        self.assertEqual(t_sec, [(0, 0, 1366, 768, False)])
+        self.assertTrue(rgn_sec)
+
+        # Single monitor fallback for secondary mode
+        t_sec_fb, rgn_sec_fb = WinWallpaperEngine._resolve_monitor_targets(
+            (0, 0, 1366, 768), (1366, 768), (1366, 768), display_mode="secondary",
+            monitors=[(0, 0, 1366, 768, True)],
+        )
+        self.assertEqual(t_sec_fb, [(0, 0, 1366, 768, True)])
+        self.assertFalse(rgn_sec_fb)
+
         t_span, rgn_span = WinWallpaperEngine._resolve_monitor_targets(
             workerw_rect, client_size, sys_size, display_mode="span", monitors=monitors
         )

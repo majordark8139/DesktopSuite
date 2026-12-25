@@ -987,7 +987,7 @@ class WinWallpaperEngine:
         cw, ch = client_size
         sw, sh = sys_size
         mode = (display_mode or "primary").strip().lower()
-        if mode not in ("primary", "all", "span"):
+        if mode not in ("primary", "secondary", "all", "span"):
             mode = "primary"
 
         # If WorkerW rect is unavailable (e.g. unit-test mocks), fall back cleanly to (0,0,max(cw,sw),max(ch,sh)).
@@ -998,6 +998,20 @@ class WinWallpaperEngine:
 
         if mode == "span":
             return [(0, 0, max(cw, ww, sw), max(ch, wh, sh), True)], False
+
+        if mode == "secondary":
+            mons = monitors if monitors is not None else cls._enumerate_monitors_win32(sw, sh)
+            sec_mons = [m for m in mons if not m[4]]
+            if sec_mons:
+                ml, mt, mr, mb, _is_p = sec_mons[0]
+                mw = mr - ml
+                mh = mb - mt
+                if mw > 0 and mh > 0:
+                    rel_x = ml - wl
+                    rel_y = mt - wt
+                    apply_rgn = (ww > mw) or (wh > mh) or (rel_x != 0) or (rel_y != 0)
+                    return [(rel_x, rel_y, mw, mh, False)], apply_rgn
+            # Single monitor connected: fall through gracefully to primary.
 
         if mode == "all":
             mons = monitors if monitors is not None else cls._enumerate_monitors_win32(sw, sh)
