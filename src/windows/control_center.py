@@ -1064,12 +1064,6 @@ class ControlCenterWindow(QMainWindow):
         h_fps.addWidget(cb_fps, 1)
         v_beh.addLayout(h_fps)
 
-        # Autostart on Windows login
-        chk_auto = QCheckBox("Launch DesktopSuite on Windows Login")
-        chk_auto.setChecked(bool(self.cfg.get("wallpaper.autostart", False)))
-        chk_auto.toggled.connect(self._on_autostart_toggled)
-        v_beh.addWidget(chk_auto)
-
         layout.addWidget(grp_beh)
         layout.addStretch()
 
@@ -1483,6 +1477,11 @@ class ControlCenterWindow(QMainWindow):
         chk_start_min.setChecked(bool(self.cfg.get("app.start_minimized", False)))
         chk_start_min.toggled.connect(lambda v: self._on_app_flag_toggled("app.start_minimized", v))
         v_tray.addWidget(chk_start_min)
+
+        chk_auto = QCheckBox("Launch DesktopSuite on Windows Login")
+        chk_auto.setChecked(bool(self.cfg.get("wallpaper.autostart", False)))
+        chk_auto.toggled.connect(self._on_autostart_toggled)
+        v_tray.addWidget(chk_auto)
 
         lbl_tray_hint = QLabel("Tip: Right-click the tray icon anytime for Pause/Restart controls or Exit DesktopSuite.")
         lbl_tray_hint.setWordWrap(True)
