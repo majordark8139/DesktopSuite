@@ -257,6 +257,39 @@ class TestWinWallpaperEngineCommands(unittest.TestCase):
         self.assertFalse(watcher._should_pause_for_foreground(4024, "WorkerW", "", False, (0, 0, 1366, 768), 1366, 768))
         self.assertTrue(watcher._should_pause_for_foreground(9999, "Chrome_WidgetWin_1", "New Tab", False, (0, 0, 800, 600), 1366, 768))
 
+    def test_multimonitor_targets_primary_all_and_span(self):
+        from src.wallpaper.win_engine import WinWallpaperEngine
+
+        # Extended layout: laptop 1366x768 on left (-1366,0), primary 1920x1080 on right (0,0)
+        workerw_rect = (-1366, 0, 1920, 1080)
+        client_size = (3286, 1080)
+        sys_size = (1920, 1080)
+        monitors = [
+            (0, 0, 1920, 1080, True),
+            (-1366, 0, 0, 768, False),
+        ]
+
+        t_pri, rgn_pri = WinWallpaperEngine._resolve_monitor_targets(
+            workerw_rect, client_size, sys_size, display_mode="primary", monitors=monitors
+        )
+        self.assertEqual(t_pri, [(1366, 0, 1920, 1080, True)])
+        self.assertTrue(rgn_pri)
+
+        t_span, rgn_span = WinWallpaperEngine._resolve_monitor_targets(
+            workerw_rect, client_size, sys_size, display_mode="span", monitors=monitors
+        )
+        self.assertEqual(t_span, [(0, 0, 3286, 1080, True)])
+        self.assertFalse(rgn_span)
+
+        t_all, rgn_all = WinWallpaperEngine._resolve_monitor_targets(
+            workerw_rect, client_size, sys_size, display_mode="all", monitors=monitors
+        )
+        self.assertEqual(
+            t_all,
+            [(1366, 0, 1920, 1080, True), (0, 0, 1366, 768, False)],
+        )
+        self.assertFalse(rgn_all)
+
 
 try:
     import cairo as _cairo  # noqa: F401

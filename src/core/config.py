@@ -59,6 +59,12 @@ DEFAULTS: dict[str, Any] = {
         # daemon: FIT="fill" → --panscan=1.0
         "fit_mode": "fill",
 
+        # Multi-monitor placement on Windows:
+        # "primary" → fit cleanly on the primary monitor (0 extra CPU/RAM; clips WorkerW#2)
+        # "all"     → run one independent mpv per monitor (secondary muted)
+        # "span"    → stretch a single mpv across the full virtual desktop
+        "display_mode": "primary",
+
         # Playback speed multiplier.  Range 0.25 – 2.0.
         # daemon: SPEED="1.0"
         "playback_speed": 1.0,

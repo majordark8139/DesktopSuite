@@ -141,7 +141,48 @@ class WinAppController:
 
         self._gui_app.aboutToQuit.connect(self.stop_all)
 
+        # Hotplug display handling: debounce monitor connect/disconnect & resolution changes
+        self._display_timer = QTimer()
+        self._display_timer.setSingleShot(True)
+        self._display_timer.setInterval(600)
+        self._display_timer.timeout.connect(self._on_display_topology_changed)
+        self._hook_screen_signals()
+
         log.info("WinAppController initialised successfully")
+
+    def _hook_screen_signals(self) -> None:
+        try:
+            self._gui_app.primaryScreenChanged.connect(self._schedule_display_reconfigure)
+            self._gui_app.screenAdded.connect(self._schedule_display_reconfigure)
+            self._gui_app.screenRemoved.connect(self._schedule_display_reconfigure)
+            pri = self._gui_app.primaryScreen()
+            if pri is not None:
+                pri.geometryChanged.connect(self._schedule_display_reconfigure)
+        except Exception as exc:
+            log.debug("Could not hook display hotplug signals: %s", exc)
+
+    def _schedule_display_reconfigure(self, *_args) -> None:
+        if not self._stopping:
+            self._display_timer.start()
+
+    def _on_display_topology_changed(self) -> None:
+        if self._stopping:
+            return
+        log.info("Display topology change detected; re-syncing canvas & wallpaper")
+        try:
+            pri = self._gui_app.primaryScreen()
+            if pri is not None:
+                try:
+                    pri.geometryChanged.disconnect(self._schedule_display_reconfigure)
+                except Exception:
+                    pass
+                pri.geometryChanged.connect(self._schedule_display_reconfigure)
+        except Exception:
+            pass
+        if self.canvas is not None:
+            self.canvas.sync_screen_geometry()
+        if self.engine.is_running():
+            self.restart_wallpaper()
 
     def start_wallpaper(self) -> bool:
         wp = self.cfg.get("wallpaper") or {}
@@ -159,6 +200,7 @@ class WinAppController:
             fit_mode=wp.get("fit_mode", "fill"),
             fps_limit=wp.get("fps_limit", "native"),
             autopause=wp.get("autopause", "maximized"),
+            display_mode=wp.get("display_mode", "primary"),
         )
         log.info("Controller.start_wallpaper result=%s", started)
         if started and self.canvas:

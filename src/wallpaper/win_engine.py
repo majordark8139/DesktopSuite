@@ -120,10 +120,34 @@ STATUS_ENTRYPOINT_NOT_FOUND = 0xC0000139  # -1073741511 signed
 if sys.platform == "win32":
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    gdi32 = ctypes.windll.gdi32
     try:
         dwmapi = ctypes.windll.dwmapi
     except Exception:
         dwmapi = None
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    MONITORENUMPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_bool, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+    )
+    user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), MONITORENUMPROC, wintypes.LPARAM]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFOEXW)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+    user32.SetWindowRgn.restype = ctypes.c_int
+    gdi32.CreateRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateRectRgn.restype = wintypes.HRGN
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
 
     class WNDCLASSEXW(ctypes.Structure):
         _fields_ = [
@@ -396,8 +420,10 @@ class WinAutoPauseWatcher:
         mode: str = "focus",
         interval: float = 0.5,
         mpv_pid: Optional[int] = None,
+        extra_ipcs: Optional[list[WinMpvIPC]] = None,
     ) -> None:
         self.ipc = ipc
+        self.extra_ipcs: list[WinMpvIPC] = list(extra_ipcs or [])
         self.mode = mode
         self.interval = interval
         self.mpv_pid = mpv_pid
@@ -513,8 +539,12 @@ class WinAutoPauseWatcher:
                     )
                     if should_pause:
                         self.ipc.pause()
+                        for x_ipc in self.extra_ipcs:
+                            x_ipc.pause()
                     else:
                         self.ipc.resume()
+                        for x_ipc in self.extra_ipcs:
+                            x_ipc.resume()
                     self._is_paused = should_pause
             except Exception as exc:
                 allowed, suppressed = get_rate_limiter().check("autopause:err", interval=5.0)
@@ -535,11 +565,13 @@ class WinWallpaperEngine:
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
         self._ipc: Optional[WinMpvIPC] = None
+        self._extra_mpvs: list[tuple[subprocess.Popen, WinMpvIPC, int, str]] = []
         self._autopause: Optional[WinAutoPauseWatcher] = None
         self.mpv_hwnd: Optional[int] = None
         self.host_hwnd: Optional[int] = None
         self._worker_hwnd: Optional[int] = None
         self._worker_orig_exstyle: Optional[int] = None
+        self._worker_rgn_applied: bool = False
         self._defview_parent_hwnd: Optional[int] = None
         self._progman_hwnd: Optional[int] = None
         self.ipc_pipe_path: Optional[str] = None
@@ -819,8 +851,8 @@ class WinWallpaperEngine:
         ],
     }
 
+    @staticmethod
     def _build_cmd(
-        self,
         mpv_bin: str,
         mpv_title: str,
         video_path: str,
@@ -832,6 +864,10 @@ class WinWallpaperEngine:
         fps_limit: str,
         screen_w: int = 0,
         screen_h: int = 0,
+        pipe_path: Optional[str] = None,
+        log_path: Optional[str] = None,
+        pos_x: int = 0,
+        pos_y: int = 0,
     ) -> list[str]:
         if backend in self._GPU_BACKEND_FLAGS:
             vo_flags = list(self._GPU_BACKEND_FLAGS[backend])
@@ -868,12 +904,12 @@ class WinWallpaperEngine:
             "--keep-open=yes",
             f"--speed={speed:.2f}",
             f"--volume={volume}",
-            f"--input-ipc-server={self.ipc_pipe_path}",
-            f"--log-file={self.log_path}",
+            f"--input-ipc-server={pipe_path}",
+            f"--log-file={log_path}",
             f"--msg-level={msg_level}",
         ]
         if screen_w > 0 and screen_h > 0:
-            cmd.append(f"--geometry={screen_w}x{screen_h}+0+0")
+            cmd.append(f"--geometry={screen_w}x{screen_h}+{pos_x}+{pos_y}")
         if mute:
             cmd.append("--no-audio")
         if fit_mode == "fill":
@@ -905,6 +941,187 @@ class WinWallpaperEngine:
             return ["gpu-angle", "direct3d", "gpu-gl-win"]
         return ["gpu-d3d11", "gpu-angle", "gpu-gl-win", "direct3d"]
 
+    @staticmethod
+    def _enumerate_monitors_win32(sys_w: int, sys_h: int) -> list[tuple[int, int, int, int, bool]]:
+        """Return list of (left, top, right, bottom, is_primary) monitor rects."""
+        monitors: list[tuple[int, int, int, int, bool]] = []
+        if sys.platform == "win32" and hasattr(user32, "EnumDisplayMonitors"):
+            try:
+                def _cb(hmon, _hdc, _lprc, _lp):
+                    info = MONITORINFOEXW()
+                    info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                        r = info.rcMonitor
+                        is_pri = bool(info.dwFlags & 1)
+                        monitors.append((int(r.left), int(r.top), int(r.right), int(r.bottom), is_pri))
+                    return True
+
+                cb = MONITORENUMPROC(_cb)
+                user32.EnumDisplayMonitors(0, None, cb, 0)
+            except Exception as exc:
+                log.warning("EnumDisplayMonitors failed: %s", exc)
+        if not monitors:
+            monitors.append((0, 0, sys_w, sys_h, True))
+        monitors.sort(key=lambda m: (not m[4], m[0], m[1]))
+        return monitors
+
+    @classmethod
+    def _resolve_monitor_targets(
+        cls,
+        workerw_rect: tuple[int, int, int, int],
+        client_size: tuple[int, int],
+        sys_size: tuple[int, int],
+        display_mode: str = "primary",
+        monitors: Optional[list[tuple[int, int, int, int, bool]]] = None,
+    ) -> tuple[list[tuple[int, int, int, int, bool]], bool]:
+        """
+        Compute ``(rel_x, rel_y, w, h, is_primary)`` child placements inside ``WorkerW #2``
+        and whether ``SetWindowRgn`` should clip ``WorkerW #2`` to avoid #F0F0F0 gray bleed
+        on unused monitors.
+        """
+        wl, wt, wr, wb = workerw_rect
+        ww = wr - wl
+        wh = wb - wt
+        cw, ch = client_size
+        sw, sh = sys_size
+        mode = (display_mode or "primary").strip().lower()
+        if mode not in ("primary", "all", "span"):
+            mode = "primary"
+
+        # If WorkerW rect is unavailable (e.g. unit-test mocks), fall back cleanly to (0,0,max(cw,sw),max(ch,sh)).
+        if ww <= 0 or wh <= 0:
+            fw = max(cw, sw)
+            fh = max(ch, sh)
+            return [(0, 0, fw, fh, True)], False
+
+        if mode == "span":
+            return [(0, 0, max(cw, ww, sw), max(ch, wh, sh), True)], False
+
+        if mode == "all":
+            mons = monitors if monitors is not None else cls._enumerate_monitors_win32(sw, sh)
+            targets: list[tuple[int, int, int, int, bool]] = []
+            for ml, mt, mr, mb, is_pri in mons:
+                mw = mr - ml
+                mh = mb - mt
+                if mw > 0 and mh > 0:
+                    targets.append((ml - wl, mt - wt, mw, mh, is_pri))
+            if targets:
+                return targets, False
+
+        # Default: "primary" — always fits 1:1 on the primary monitor (0,0,sw,sh).
+        rel_x = -wl
+        rel_y = -wt
+        apply_rgn = (ww > sw) or (wh > sh) or (wl != 0) or (wt != 0)
+        return [(rel_x, rel_y, sw, sh, True)], apply_rgn
+
+    def _apply_workerw_region(
+        self, workerw_target: int, target: Optional[tuple[int, int, int, int]]
+    ) -> None:
+        """Clip WorkerW #2 to a single monitor rect or clear the region (None)."""
+        if sys.platform != "win32" or not workerw_target or not user32.IsWindow(workerw_target):
+            return
+        try:
+            if target is None:
+                if self._worker_rgn_applied:
+                    user32.SetWindowRgn(workerw_target, None, True)
+                    self._worker_rgn_applied = False
+                    log.info("Cleared WorkerW #2 window region (hwnd=0x%X)", workerw_target)
+            else:
+                tx, ty, tw, th = target
+                hrgn = gdi32.CreateRectRgn(tx, ty, tx + tw, ty + th)
+                if hrgn:
+                    if user32.SetWindowRgn(workerw_target, hrgn, True):
+                        self._worker_rgn_applied = True
+                        log.info(
+                            "Clipped WorkerW #2 region to primary monitor (%d,%d,%d,%d) so secondary monitors keep static wallpaper",
+                            tx, ty, tx + tw, ty + th,
+                        )
+                    else:
+                        gdi32.DeleteObject(hrgn)
+        except Exception as exc:
+            log.warning("_apply_workerw_region failed: %s", exc)
+
+    def _spawn_secondary_monitor_mpv(
+        self,
+        mpv_bin: str,
+        workerw_target: int,
+        backend: str,
+        video_path: str,
+        speed: float,
+        fit_mode: str,
+        fps_limit: str,
+        target: tuple[int, int, int, int],
+        index: int,
+    ) -> Optional[tuple[subprocess.Popen, WinMpvIPC, int, str]]:
+        tx, ty, tw, th = target
+        unique_id = uuid.uuid4().hex[:8]
+        mpv_title = f"DesktopSuiteBgMpv_{unique_id}_m{index}"
+        pipe_path = rf"\\.\pipe\mpv-livewal-{unique_id}"
+        sec_log = str(get_log_dir() / f"mpv_mon{index}_latest.log")
+        ipc = WinMpvIPC(pipe_path)
+        cmd = self._build_cmd(
+            mpv_bin, mpv_title, video_path, backend,
+            speed, 0, True, fit_mode, fps_limit,
+            screen_w=tw, screen_h=th, pipe_path=pipe_path, log_path=sec_log,
+            pos_x=tx, pos_y=ty,
+        )
+        log.info("Spawning secondary monitor #%d mpv (%dx%d at %d,%d, backend=%s)", index, tw, th, tx, ty, backend)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                creationflags=0x08000000,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            log.warning("Failed to spawn secondary monitor mpv #%d: %s", index, exc)
+            return None
+
+        hwnd = 0
+        start_poll = time.time()
+        while time.time() - start_poll < 5.0:
+            if proc.poll() is not None:
+                break
+            found = self._find_mpv_window(proc.pid, mpv_title)
+            if found:
+                hwnd = found
+                break
+            time.sleep(0.01)
+
+        if not hwnd or proc.poll() is not None:
+            self._terminate_proc(proc, ipc)
+            return None
+
+        try:
+            user32.ShowWindow(hwnd, SW_HIDE)
+            _delete_taskbar_tab(hwnd)
+            if backend.startswith("gpu-"):
+                v_start = time.time()
+                while time.time() - v_start < 2.5 and proc.poll() is None:
+                    res_vo = ipc.send_command(["get_property", "vo-configured"])
+                    if res_vo and res_vo.get("data"):
+                        break
+                    time.sleep(0.03)
+                ipc.send_command(["set_property", "msg-level", "all=warn,vo=v,hwdec=v"])
+            self._apply_mpv_child_styles(hwnd, strip_visible=True)
+            user32.SetParent(hwnd, workerw_target)
+            _delete_taskbar_tab(hwnd)
+            user32.SetWindowPos(
+                hwnd, 0, tx, ty, tw, th,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            )
+            user32.ShowWindow(hwnd, SW_SHOWNA)
+            self._scrub_mpv_taskbar_windows(proc.pid, hwnd, workerw_target, tw, th, pos_x=tx, pos_y=ty)
+            log.info("Secondary monitor #%d mpv 0x%X placed at (%d,%d %dx%d) (PID %d)", index, hwnd, tx, ty, tw, th, proc.pid)
+            return (proc, ipc, hwnd, pipe_path)
+        except Exception as exc:
+            log.warning("Failed to reparent secondary monitor mpv #%d: %s", index, exc)
+            self._terminate_proc(proc, ipc)
+            if user32.IsWindow(hwnd):
+                user32.DestroyWindow(hwnd)
+            return None
+
     def start(
         self,
         video_path: str,
@@ -914,6 +1131,7 @@ class WinWallpaperEngine:
         fit_mode: str = "fill",
         fps_limit: str = "native",
         autopause: str = "maximized",
+        display_mode: str = "primary",
     ) -> bool:
         self.stop(restore_wallpaper=False)
 
@@ -945,13 +1163,23 @@ class WinWallpaperEngine:
 
         rect = wintypes.RECT()
         user32.GetClientRect(workerw_target, ctypes.byref(rect))
+        wrect = wintypes.RECT()
+        user32.GetWindowRect(workerw_target, ctypes.byref(wrect))
         sys_w = user32.GetSystemMetrics(SM_CXSCREEN)
         sys_h = user32.GetSystemMetrics(SM_CYSCREEN)
-        screen_w = max(rect.right - rect.left, sys_w)
-        screen_h = max(rect.bottom - rect.top, sys_h)
+        targets, apply_rgn = self._resolve_monitor_targets(
+            workerw_rect=(wrect.left, wrect.top, wrect.right, wrect.bottom),
+            client_size=(rect.right - rect.left, rect.bottom - rect.top),
+            sys_size=(sys_w, sys_h),
+            display_mode=display_mode,
+        )
+        pos_x, pos_y, screen_w, screen_h, _is_pri = targets[0]
+        self._apply_workerw_region(workerw_target, (pos_x, pos_y, screen_w, screen_h) if apply_rgn else None)
         log.info(
-            "Target container hwnd=0x%X client=(%d x %d), system_screen=(%d x %d), final=(%d x %d)",
-            workerw_target, rect.right - rect.left, rect.bottom - rect.top, sys_w, sys_h, screen_w, screen_h,
+            "Target container hwnd=0x%X client=(%dx%d) wrect=(%d,%d,%d,%d) primary=(%dx%d) mode=%r -> primary_target=(%d,%d %dx%d) rgn=%s total_targets=%d",
+            workerw_target, rect.right - rect.left, rect.bottom - rect.top,
+            wrect.left, wrect.top, wrect.right, wrect.bottom,
+            sys_w, sys_h, display_mode, pos_x, pos_y, screen_w, screen_h, apply_rgn, len(targets),
         )
 
         backends = self._preferred_backends()
@@ -966,6 +1194,8 @@ class WinWallpaperEngine:
                 mpv_bin, mpv_title, video_path, backend,
                 speed, volume, mute, fit_mode, fps_limit,
                 screen_w=screen_w, screen_h=screen_h,
+                pipe_path=self.ipc_pipe_path, log_path=self.log_path,
+                pos_x=pos_x, pos_y=pos_y,
             )
             log.info("Spawning mpv backend=%s: %s", backend, cmd)
 
@@ -1076,13 +1306,16 @@ class WinWallpaperEngine:
 
                     # 4. Position, size, and show without activating
                     swp_ok = user32.SetWindowPos(
-                        mpv_hwnd, 0, 0, 0, screen_w, screen_h,
+                        mpv_hwnd, 0, pos_x, pos_y, screen_w, screen_h,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
                     )
                     err_swp = kernel32.GetLastError()
                     user32.ShowWindow(mpv_hwnd, SW_SHOWNA)
                     # Purge any Explorer shell-hook taskbar entry queued during creation/show
-                    self._scrub_mpv_taskbar_windows(self._proc.pid, mpv_hwnd, workerw_target, screen_w, screen_h)
+                    self._scrub_mpv_taskbar_windows(
+                        self._proc.pid, mpv_hwnd, workerw_target, screen_w, screen_h,
+                        pos_x=pos_x, pos_y=pos_y,
+                    )
 
                     actual_parent = user32.GetParent(mpv_hwnd)
                     actual_vis = bool(user32.IsWindowVisible(mpv_hwnd))
@@ -1108,12 +1341,25 @@ class WinWallpaperEngine:
                     )
                     log_win32_window_tree(f"after reparent ({backend})", log)
 
+                    # Spawn independent muted mpv instances for secondary monitors in "all" mode
+                    extra_ipcs: list[WinMpvIPC] = []
+                    if len(targets) > 1:
+                        for idx, (tx, ty, tw, th, _is_p) in enumerate(targets[1:], start=1):
+                            sec = self._spawn_secondary_monitor_mpv(
+                                mpv_bin, workerw_target, backend, video_path,
+                                speed, fit_mode, fps_limit, (tx, ty, tw, th), idx,
+                            )
+                            if sec is not None:
+                                self._extra_mpvs.append(sec)
+                                extra_ipcs.append(sec[1])
+
                     self._autopause = WinAutoPauseWatcher(
-                        self._ipc, mode=autopause, mpv_pid=self._proc.pid,
+                        self._ipc, mode=autopause, mpv_pid=self._proc.pid, extra_ipcs=extra_ipcs,
                     )
                     self._autopause.start()
                     self._start_health_probe(
-                        self._proc, self._ipc, mpv_hwnd, workerw_target, screen_w, screen_h, backend
+                        self._proc, self._ipc, mpv_hwnd, workerw_target, screen_w, screen_h, backend,
+                        pos_x=pos_x, pos_y=pos_y,
                     )
                     return True
                 except Exception as exc:
@@ -1183,6 +1429,8 @@ class WinWallpaperEngine:
         workerw_target: int,
         screen_w: int,
         screen_h: int,
+        pos_x: int = 0,
+        pos_y: int = 0,
     ) -> list[str]:
         """
         Ensure neither `main_hwnd` nor any auxiliary top-level window owned by `pid`
@@ -1214,7 +1462,7 @@ class WinWallpaperEngine:
                 if par != workerw_target:
                     user32.SetParent(hwnd, workerw_target)
                     user32.SetWindowPos(
-                        hwnd, 0, 0, 0, screen_w, screen_h,
+                        hwnd, 0, pos_x, pos_y, screen_w, screen_h,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     )
             else:
@@ -1244,6 +1492,8 @@ class WinWallpaperEngine:
         screen_w: int,
         screen_h: int,
         backend: str,
+        pos_x: int = 0,
+        pos_y: int = 0,
     ) -> None:
         """Schedule non-blocking post-launch scrubs (removing delayed taskbar tabs) and health probes."""
         def _probe():
@@ -1272,7 +1522,7 @@ class WinWallpaperEngine:
                     return
 
                 scrubbed = self._scrub_mpv_taskbar_windows(
-                    proc.pid, mpv_hwnd, workerw_target, screen_w, screen_h
+                    proc.pid, mpv_hwnd, workerw_target, screen_w, screen_h, pos_x=pos_x, pos_y=pos_y
                 )
                 if not run_ipc:
                     continue
@@ -1384,6 +1634,16 @@ class WinWallpaperEngine:
             self._autopause.stop()
             self._autopause = None
 
+        if self._extra_mpvs:
+            for x_proc, x_ipc, x_hwnd, _x_pipe in self._extra_mpvs:
+                try:
+                    self._terminate_proc(x_proc, x_ipc)
+                    if sys.platform == "win32" and x_hwnd and user32.IsWindow(x_hwnd):
+                        user32.DestroyWindow(x_hwnd)
+                except Exception:
+                    pass
+            self._extra_mpvs.clear()
+
         if self._proc is not None:
             pid = self._proc.pid
             rc = self._terminate_proc(self._proc, self._ipc)
@@ -1406,15 +1666,19 @@ class WinWallpaperEngine:
         fit_mode: str = "fill",
         fps_limit: str = "native",
         autopause: str = "maximized",
+        display_mode: str = "primary",
     ) -> bool:
         self.stop(restore_wallpaper=False)
-        return self.start(video_path, speed, volume, mute, fit_mode, fps_limit, autopause)
+        return self.start(video_path, speed, volume, mute, fit_mode, fps_limit, autopause, display_mode)
 
     def refresh_desktop_wallpaper(self) -> None:
         """Repaint the static desktop wallpaper and force repaint of WorkerW windows and Progman."""
         if sys.platform != "win32":
             return
         try:
+            if self._worker_rgn_applied and self._worker_hwnd and user32.IsWindow(self._worker_hwnd):
+                user32.SetWindowRgn(self._worker_hwnd, None, True)
+                self._worker_rgn_applied = False
             if (
                 self._worker_orig_exstyle is not None
                 and self._worker_hwnd
@@ -1444,6 +1708,11 @@ class WinWallpaperEngine:
         if res and "data" in res:
             is_paused = bool(res["data"])
             ok = self._ipc.resume() if is_paused else self._ipc.pause()
+            for _p, x_ipc, _h, _pp in self._extra_mpvs:
+                if is_paused:
+                    x_ipc.resume()
+                else:
+                    x_ipc.pause()
             log.info("toggle_pause: %s -> %s (ok=%s)", "RESUMED" if is_paused else "PAUSED", not is_paused, ok)
             return ok
         return False
@@ -1456,6 +1725,8 @@ class WinWallpaperEngine:
     def set_speed(self, speed: float) -> None:
         if self._ipc:
             ok = self._ipc.set_speed(speed)
+            for _p, x_ipc, _h, _pp in self._extra_mpvs:
+                x_ipc.set_speed(speed)
             log.debug("set_speed(%.2f) -> ok=%s", speed, ok)
 
     def set_mute(self, mute: bool) -> None:

@@ -255,7 +255,7 @@ class WinDesktopCanvasWindow(QWidget):
         geo = screen.geometry() if screen else None
         self.width = geo.width() if geo else 1920
         self.height = geo.height() if geo else 1080
-        self.setGeometry(0, 0, self.width, self.height)
+        self.setGeometry(geo.x() if geo else 0, geo.y() if geo else 0, self.width, self.height)
 
         # Dual Cairo-Qt zero-copy surfaces:
         #   _static_surface caches unmasked clock + date + background (rebuilt ~1x/min or 1x/sec)
@@ -355,6 +355,52 @@ class WinDesktopCanvasWindow(QWidget):
         if self._shared_surface is not None:
             self._shared_surface.clear_transparent()
         self.update()
+
+    def sync_screen_geometry(self) -> bool:
+        """Resize overlay surfaces cleanly when the primary display changes or resizes."""
+        if self._stopping:
+            return False
+        screen = QApplication.primaryScreen()
+        geo = screen.geometry() if screen else None
+        if geo is None:
+            return False
+        new_x, new_y, new_w, new_h = geo.x(), geo.y(), geo.width(), geo.height()
+        if new_w <= 0 or new_h <= 0:
+            return False
+        if new_w == self.width and new_h == self.height and self.x() == new_x and self.y() == new_y:
+            return False
+        log.info(
+            "WinDesktopCanvasWindow display changed: (%d,%d %dx%d) -> (%d,%d %dx%d)",
+            self.x(), self.y(), self.width, self.height, new_x, new_y, new_w, new_h,
+        )
+        self.width = new_w
+        self.height = new_h
+        self.setGeometry(new_x, new_y, new_w, new_h)
+        from src.core.win7_font_engine import SharedCairoQtSurface
+        self._ctx = None
+        self._surface = None
+        self._static_ctx = None
+        self._static_cairo = None
+        self._depth_scratch_ctx = None
+        self._depth_scratch_cairo = None
+        for attr in ("_shared_surface", "_static_surface", "_depth_scratch"):
+            old = getattr(self, attr, None)
+            if old is not None:
+                old.dispose()
+                setattr(self, attr, None)
+        self._shared_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
+        self._static_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
+        self._ctx = self._shared_surface.create_context()
+        self._surface = self._shared_surface.cairo_surface
+        self._static_ctx = self._static_surface.create_context()
+        self._static_cairo = self._static_surface.cairo_surface
+        self._depth_mask.invalidate()
+        self._depth_key = None
+        self._static_key = None
+        self._force_full_repaint = True
+        self.lower_to_desktop(force=True)
+        self.update()
+        return True
 
     def reload_config(self) -> None:
         self.drag._load_positions()

@@ -1025,6 +1025,19 @@ class ControlCenterWindow(QMainWindow):
         h_fit.addWidget(cb_fit, 1)
         v_beh.addLayout(h_fit)
 
+        # Display Mode (multi-monitor handling)
+        h_disp = QHBoxLayout()
+        h_disp.setSpacing(8)
+        h_disp.addWidget(self._make_field_label("Display Mode:"))
+        cb_disp = QComboBox()
+        cb_disp.setMinimumWidth(0)
+        cb_disp.addItems(["Primary Monitor", "All Monitors (Duplicate)", "Span All Monitors"])
+        disp_map = {"primary": 0, "all": 1, "span": 2}
+        cb_disp.setCurrentIndex(disp_map.get(self.cfg.get("wallpaper.display_mode", "primary"), 0))
+        cb_disp.currentIndexChanged.connect(lambda i: self._on_display_mode_changed(["primary", "all", "span"][i]))
+        h_disp.addWidget(cb_disp, 1)
+        v_beh.addLayout(h_disp)
+
         # Auto-Pause
         h_ap = QHBoxLayout()
         h_ap.setSpacing(8)
@@ -1940,6 +1953,13 @@ class ControlCenterWindow(QMainWindow):
         log.info("UI Change: wallpaper.fit_mode=%r", val)
         self.cfg.set("wallpaper.fit_mode", val)
         self.cfg.save()
+
+    def _on_display_mode_changed(self, val: str) -> None:
+        log.info("UI Change: wallpaper.display_mode=%r", val)
+        self.cfg.set("wallpaper.display_mode", val)
+        self.cfg.save()
+        if self.ctrl.engine.is_running():
+            self.ctrl.restart_wallpaper()
 
     def _on_ap_changed(self, val: str) -> None:
         log.info("UI Change: wallpaper.autopause=%r", val)
