@@ -22,7 +22,7 @@ from typing import Any, Optional
 import cairo
 import numpy as np
 from PyQt5.QtWidgets import QWidget, QApplication
-from PyQt5.QtCore import Qt, QTimer, QPoint, QRect
+from PyQt5.QtCore import Qt, QTimer, QPoint, QRect, QRectF
 from PyQt5.QtGui import QPainter, QImage
 
 from src.canvas.depth_mask import DepthMaskManager
@@ -295,6 +295,8 @@ class WinDesktopCanvasWindow(QWidget):
         self._win_event_hooks: list[int] = []
         self._win_event_cb = None
         self._z_check_counter = 0
+        self._started = False
+        self._mirrors: list[WinMirrorCanvasWindow] = []
 
         # 25 FPS smart animation tick (smooth bars, skips repaints when idle & silent)
         self._timer = QTimer(self)
@@ -309,12 +311,14 @@ class WinDesktopCanvasWindow(QWidget):
 
     def start(self) -> None:
         log.info("WinDesktopCanvasWindow.start()")
+        self._started = True
         self.show()
         if self.x() != self._target_x or self.y() != self._target_y or super().width() != self.width or super().height() != self.height:
             self.setGeometry(self._target_x, self._target_y, self.width, self.height)
         self._configure_native_window_attrs()
         self._install_win_event_hooks()
         self.lower_to_desktop(force=True)
+        self._sync_mirrors()
 
     def stop(self) -> None:
         if self._stopping:
@@ -324,6 +328,7 @@ class WinDesktopCanvasWindow(QWidget):
             "WinDesktopCanvasWindow.stop() after %d paints (%d ticks, %d static rebuilds)",
             self._paint_count, self._tick_count, self._static_rebuilds,
         )
+        self._dispose_mirrors()
         self._uninstall_win_event_hooks()
         try:
             self._timer.stop()
@@ -380,8 +385,28 @@ class WinDesktopCanvasWindow(QWidget):
                 return (g[0], g[1], g[2], g[3])
         return None
 
-    def _resolve_target_screen_geometry(self) -> Optional[tuple[int, int, int, int]]:
-        display_mode = str(self.cfg.get("wallpaper.display_mode") or "primary")
+    @staticmethod
+    def _select_mirror_screen_geometries(
+        display_mode: str,
+        primary_geo: Optional[tuple[int, int, int, int]],
+        all_geos: list[tuple[int, int, int, int, bool]],
+    ) -> list[tuple[int, int, int, int]]:
+        """Return secondary monitor (x, y, w, h) rects to mirror the HUD onto in 'all' mode."""
+        mode = (display_mode or "primary").strip().lower()
+        if mode != "all":
+            return []
+        mirrors = [
+            (g[0], g[1], g[2], g[3])
+            for g in all_geos
+            if not g[4]
+            and g[2] > 0
+            and g[3] > 0
+            and (primary_geo is None or (g[0], g[1], g[2], g[3]) != primary_geo)
+        ]
+        mirrors.sort(key=lambda g: (g[0], g[1]))
+        return mirrors
+
+    def _collect_screen_geometries(self) -> tuple[Optional[tuple[int, int, int, int]], list[tuple[int, int, int, int, bool]]]:
         pri = QApplication.primaryScreen()
         pg = pri.geometry() if pri is not None else None
         pri_geo = (pg.x(), pg.y(), pg.width(), pg.height()) if pg is not None else None
@@ -391,7 +416,42 @@ class WinDesktopCanvasWindow(QWidget):
             tup = (sg.x(), sg.y(), sg.width(), sg.height())
             is_pri = (s == pri) or (pri_geo is not None and tup == pri_geo)
             all_geos.append((tup[0], tup[1], tup[2], tup[3], is_pri))
+        return pri_geo, all_geos
+
+    def _resolve_target_screen_geometry(self) -> Optional[tuple[int, int, int, int]]:
+        display_mode = str(self.cfg.get("wallpaper.display_mode") or "primary")
+        pri_geo, all_geos = self._collect_screen_geometries()
         return self._select_target_screen_geometry(display_mode, pri_geo, all_geos)
+
+    def _dispose_mirrors(self) -> None:
+        for m in self._mirrors:
+            try:
+                m.stop()
+            except Exception:
+                pass
+        self._mirrors.clear()
+
+    def _sync_mirrors(self) -> None:
+        if self._stopping or not self._started:
+            return
+        display_mode = str(self.cfg.get("wallpaper.display_mode") or "primary")
+        pri_geo, all_geos = self._collect_screen_geometries()
+        want = self._select_mirror_screen_geometries(display_mode, pri_geo, all_geos)
+        cur = [m.target_geometry() for m in self._mirrors]
+        if cur == want:
+            for m in self._mirrors:
+                m.sync_position()
+                m.lower_to_desktop(force=False)
+                m.update()
+            return
+        self._dispose_mirrors()
+        for mx, my, mw, mh in want:
+            mirror = WinMirrorCanvasWindow(self, mx, my, mw, mh)
+            self._mirrors.append(mirror)
+            mirror.start()
+        if want:
+            log.info("Spawned %d duplicate HUD mirror canvas(es): %s", len(want), want)
+        self.update()
 
     def sync_screen_geometry(self) -> bool:
         """Move and resize overlay surfaces cleanly when the target display or display_mode changes."""
@@ -399,9 +459,11 @@ class WinDesktopCanvasWindow(QWidget):
             return False
         target_geo = self._resolve_target_screen_geometry()
         if target_geo is None:
+            self._sync_mirrors()
             return False
         new_x, new_y, new_w, new_h = target_geo
         if new_w <= 0 or new_h <= 0:
+            self._sync_mirrors()
             return False
         if (
             new_w == self.width
@@ -411,6 +473,7 @@ class WinDesktopCanvasWindow(QWidget):
             and self.x() == new_x
             and self.y() == new_y
         ):
+            self._sync_mirrors()
             return False
         log.info(
             "WinDesktopCanvasWindow display changed: (%d,%d %dx%d) -> (%d,%d %dx%d)",
@@ -446,6 +509,7 @@ class WinDesktopCanvasWindow(QWidget):
             self._static_key = None
             self._force_full_repaint = True
         self.lower_to_desktop(force=True)
+        self._sync_mirrors()
         self.update()
         return True
 
@@ -616,6 +680,8 @@ class WinDesktopCanvasWindow(QWidget):
     def lower_to_desktop(self, force: bool = True, drop_topmost: bool = False) -> None:
         """Position the canvas window at the desktop layer immediately above WorkerW/Progman."""
         self._ensure_desktop_layer(force=force, drop_topmost=drop_topmost)
+        for m in self._mirrors:
+            m.lower_to_desktop(force=force, drop_topmost=drop_topmost)
 
     def toggle_edit_mode(self) -> bool:
         self._edit_mode = not self._edit_mode
@@ -899,6 +965,8 @@ class WinDesktopCanvasWindow(QWidget):
             self._z_check_counter = 0
             if not self._edit_mode:
                 self._ensure_desktop_layer(force=False)
+                for m in self._mirrors:
+                    m.lower_to_desktop(force=False)
 
         now_sec = int(time.time())
         if now_sec != self._last_sec:
@@ -1034,6 +1102,10 @@ class WinDesktopCanvasWindow(QWidget):
         except Exception as exc:
             self._log_paint_error("paintEvent_drawImage", exc)
 
+        if self._mirrors:
+            for m in self._mirrors:
+                m.schedule_from_source(dirty)
+
         now = time.monotonic()
         if now - self._last_canvas_hb >= 5.0:
             self._last_canvas_hb = now
@@ -1104,6 +1176,222 @@ class WinDesktopCanvasWindow(QWidget):
                     and not self._z_order_guard
                 ):
                     QTimer.singleShot(0, lambda: self._ensure_desktop_layer(force=False))
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+
+class WinMirrorCanvasWindow(QWidget):
+    """
+    Lightweight click-through mirror overlay for ``display_mode='all'`` (Duplicate).
+    Reuses the primary canvas's already-rendered/depth-masked QImage so secondary monitors
+    mirror the clock, date, visualizer, and drag preview at near-zero extra CPU/RAM cost.
+    """
+
+    def __init__(self, source: WinDesktopCanvasWindow, x: int, y: int, w: int, h: int) -> None:
+        super().__init__()
+        self._source: Optional[WinDesktopCanvasWindow] = source
+        self._target_x = x
+        self._target_y = y
+        self.width = w
+        self.height = h
+        self._stopping = False
+        self._z_order_guard = False
+        self._temp_topmost_for_desktop = False
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.NoFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setWindowTitle("DesktopSuite Canvas Mirror")
+        self.setGeometry(x, y, w, h)
+
+    def target_geometry(self) -> tuple[int, int, int, int]:
+        return (self._target_x, self._target_y, self.width, self.height)
+
+    @staticmethod
+    def _compute_dest_rect(
+        src_w: int, src_h: int, dst_w: int, dst_h: int, fit_mode: str = "fill"
+    ) -> tuple[float, float, float, float]:
+        """Compute (ox, oy, rw, rh) matching mpv's fill/fit/stretch framing."""
+        if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+            return (0.0, 0.0, float(max(0, dst_w)), float(max(0, dst_h)))
+        mode = (fit_mode or "fill").strip().lower()
+        if mode == "stretch":
+            return (0.0, 0.0, float(dst_w), float(dst_h))
+        if mode == "fit":
+            scale = min(dst_w / src_w, dst_h / src_h)
+        else:
+            scale = max(dst_w / src_w, dst_h / src_h)
+        rw = src_w * scale
+        rh = src_h * scale
+        return ((dst_w - rw) / 2.0, (dst_h - rh) / 2.0, rw, rh)
+
+    def start(self) -> None:
+        self.show()
+        self.sync_position()
+        self._configure_native_window_attrs()
+        self.lower_to_desktop(force=True)
+        self.update()
+
+    def stop(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        self._source = None
+        self.hide()
+        self.close()
+        self.deleteLater()
+
+    def sync_position(self) -> None:
+        if self._stopping:
+            return
+        if (
+            self.x() != self._target_x
+            or self.y() != self._target_y
+            or super().width() != self.width
+            or super().height() != self.height
+        ):
+            self.setGeometry(self._target_x, self._target_y, self.width, self.height)
+
+    def _configure_native_window_attrs(self) -> None:
+        if sys.platform != "win32" or _user32 is None or self._stopping:
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd or not _user32.IsWindow(hwnd):
+                return
+            if _dwmapi is not None:
+                excl = ctypes.c_int(1)
+                _dwmapi.DwmSetWindowAttribute(
+                    hwnd, _DWMWA_EXCLUDED_FROM_PEEK, ctypes.byref(excl), ctypes.sizeof(excl)
+                )
+                flip_policy = ctypes.c_int(_DWMFLIP3D_EXCLUDEBELOW)
+                _dwmapi.DwmSetWindowAttribute(
+                    hwnd, _DWMWA_FLIP3D_POLICY, ctypes.byref(flip_policy), ctypes.sizeof(flip_policy)
+                )
+            exstyle = _user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
+            desired = exstyle | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE | _WS_EX_TRANSPARENT | _WS_EX_LAYERED
+            if desired != exstyle:
+                _user32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, desired)
+                _user32.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+                )
+        except Exception as exc:
+            log.debug("WinMirrorCanvasWindow attrs error: %s", exc)
+
+    def lower_to_desktop(self, force: bool = False, drop_topmost: bool = False) -> None:
+        if sys.platform != "win32" or _user32 is None or self._stopping or self._z_order_guard:
+            return
+        self._z_order_guard = True
+        try:
+            hwnd = int(self.winId())
+            if not hwnd or not _user32.IsWindow(hwnd):
+                return
+            restored = False
+            if _user32.IsIconic(hwnd) or not _user32.IsWindowVisible(hwnd):
+                _user32.ShowWindow(hwnd, _SW_SHOWNA)
+                restored = True
+            anchor = _find_desktop_anchor_hwnd()
+            above_before = bool(anchor and _is_window_above(hwnd, anchor))
+            if drop_topmost and self._temp_topmost_for_desktop:
+                _user32.SetWindowPos(
+                    hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0,
+                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+                )
+                self._temp_topmost_for_desktop = False
+            if not force and not restored and (not anchor or above_before):
+                return
+            swp_flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE
+            if restored:
+                swp_flags |= _SWP_SHOWWINDOW
+            _place_above_anchor(hwnd, anchor, swp_flags)
+            if anchor and not _is_window_above(hwnd, anchor):
+                if _user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, swp_flags):
+                    self._temp_topmost_for_desktop = True
+        except Exception as exc:
+            log.debug("WinMirrorCanvasWindow lower_to_desktop error: %s", exc)
+        finally:
+            self._z_order_guard = False
+
+    def schedule_from_source(self, src_dirty: QRect) -> None:
+        if self._stopping or self._source is None:
+            return
+        src = self._source
+        if src_dirty.isEmpty() or (src_dirty.width() >= src.width and src_dirty.height() >= src.height):
+            self.update()
+            return
+        fit_mode = str(src.cfg.get("wallpaper.fit_mode") or "fill")
+        ox, oy, rw, rh = self._compute_dest_rect(src.width, src.height, self.width, self.height, fit_mode)
+        if src.width <= 0 or src.height <= 0:
+            self.update()
+            return
+        sx = rw / src.width
+        sy = rh / src.height
+        mapped = QRect(
+            int(math.floor(ox + src_dirty.x() * sx)) - 2,
+            int(math.floor(oy + src_dirty.y() * sy)) - 2,
+            int(math.ceil(src_dirty.width() * sx)) + 4,
+            int(math.ceil(src_dirty.height() * sy)) + 4,
+        ).intersected(self.rect())
+        if not mapped.isEmpty():
+            self.update(mapped)
+
+    def paintEvent(self, event) -> None:
+        src = self._source
+        if self._stopping or src is None or src._shared_surface is None:
+            return
+        dirty = event.rect().intersected(self.rect())
+        if dirty.isEmpty():
+            dirty = self.rect()
+        fit_mode = str(src.cfg.get("wallpaper.fit_mode") or "fill")
+        ox, oy, rw, rh = self._compute_dest_rect(src.width, src.height, self.width, self.height, fit_mode)
+        painter = QPainter(self)
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.setClipRect(dirty)
+            if fit_mode.strip().lower() == "fit":
+                painter.fillRect(dirty, Qt.transparent)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            blit_img = src._shared_surface.get_blit_qimage()
+            painter.drawImage(QRectF(ox, oy, rw, rh), blit_img, QRectF(0, 0, src.width, src.height))
+            del blit_img
+        except Exception as exc:
+            src._log_paint_error("mirror_paintEvent", exc)
+        finally:
+            painter.end()
+
+    def nativeEvent(self, eventType, message):
+        if (
+            sys.platform == "win32"
+            and _WINDOWPOS is not None
+            and not self._stopping
+            and eventType in (b"windows_generic_MSG", "windows_generic_MSG")
+        ):
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == _WM_NCHITTEST:
+                    return True, _HTTRANSPARENT
+                if msg.message == _WM_MOUSEACTIVATE:
+                    return True, _MA_NOACTIVATE
+                if msg.message == _WM_SYSCOMMAND and (msg.wParam & 0xFFF0) == _SC_MINIMIZE:
+                    return True, 0
+                if msg.message == _WM_SHOWWINDOW and not msg.wParam:
+                    QTimer.singleShot(0, lambda: self.lower_to_desktop(force=True))
+                    return True, 0
+                if msg.message == _WM_WINDOWPOSCHANGING and msg.lParam:
+                    wp = _WINDOWPOS.from_address(int(msg.lParam))
+                    wp.flags &= ~_SWP_HIDEWINDOW
+                    if (wp.flags & _SWP_NOMOVE) == 0 and (wp.x <= -10000 or wp.y <= -10000):
+                        wp.x = self._target_x
+                        wp.y = self._target_y
+                        wp.cx = self.width
+                        wp.cy = self.height
+                elif msg.message == _WM_SIZE and msg.wParam == _SIZE_MINIMIZED:
+                    QTimer.singleShot(0, lambda: self.lower_to_desktop(force=True))
+                elif msg.message == _WM_WINDOWPOSCHANGED and not self._z_order_guard:
+                    QTimer.singleShot(0, lambda: self.lower_to_desktop(force=False))
             except Exception:
                 pass
         return super().nativeEvent(eventType, message)

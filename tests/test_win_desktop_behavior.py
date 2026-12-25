@@ -350,6 +350,37 @@ class TestWinDesktopCanvasZOrderHelpers(unittest.TestCase):
         )
 
     @unittest.skipUnless(_HAS_CANVAS_STACK, "Requires PyQt5 + cairo + numpy")
+    def test_mirror_screen_geometries_and_dest_rect(self):
+        from src.canvas.win_window import WinDesktopCanvasWindow, WinMirrorCanvasWindow
+
+        pri = (0, 0, 1920, 1080)
+        all_geos = [
+            (0, 0, 1920, 1080, True),
+            (-1366, 0, 1366, 768, False),
+        ]
+        self.assertEqual(
+            WinDesktopCanvasWindow._select_mirror_screen_geometries("all", pri, all_geos),
+            [(-1366, 0, 1366, 768)],
+        )
+        for other in ("primary", "secondary", "span"):
+            self.assertEqual(
+                WinDesktopCanvasWindow._select_mirror_screen_geometries(other, pri, all_geos),
+                [],
+            )
+        ox, oy, rw, rh = WinMirrorCanvasWindow._compute_dest_rect(1920, 1080, 1366, 768, "fill")
+        self.assertAlmostEqual(rw, 1366.0, places=2)
+        self.assertAlmostEqual(ox, 0.0, places=2)
+        self.assertGreaterEqual(rh, 768.0)
+        self.assertEqual(
+            WinMirrorCanvasWindow._compute_dest_rect(1920, 1080, 1366, 768, "stretch"),
+            (0.0, 0.0, 1366.0, 768.0),
+        )
+        fx, fy, fw, fh = WinMirrorCanvasWindow._compute_dest_rect(1920, 1080, 1366, 768, "fit")
+        self.assertAlmostEqual(fh, 768.0, places=2)
+        self.assertAlmostEqual(fy, 0.0, places=2)
+        self.assertLessEqual(fw, 1366.0)
+
+    @unittest.skipUnless(_HAS_CANVAS_STACK, "Requires PyQt5 + cairo + numpy")
     def test_zorder_anchor_and_place_skips_elevated_uipi_windows(self):
         from src.canvas.win_window import (
             _HWND_TOP,
