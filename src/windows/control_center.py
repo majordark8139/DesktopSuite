@@ -1957,6 +1957,8 @@ class ControlCenterWindow(QMainWindow):
         log.info("UI Change: wallpaper.display_mode=%r", val)
         self.cfg.set("wallpaper.display_mode", val)
         self.cfg.save()
+        if self.ctrl.canvas is not None:
+            self.ctrl.canvas.sync_screen_geometry()
         if self.ctrl.engine.is_running():
             self.ctrl.restart_wallpaper()
 

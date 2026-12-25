@@ -316,6 +316,40 @@ except Exception:
 
 class TestWinDesktopCanvasZOrderHelpers(unittest.TestCase):
     @unittest.skipUnless(_HAS_CANVAS_STACK, "Requires PyQt5 + cairo + numpy")
+    def test_select_target_screen_geometry_matches_display_mode(self):
+        from src.canvas.win_window import WinDesktopCanvasWindow
+
+        pri = (0, 0, 1920, 1080)
+        all_geos = [
+            (0, 0, 1920, 1080, True),
+            (-1366, 0, 1366, 768, False),
+        ]
+        self.assertEqual(
+            WinDesktopCanvasWindow._select_target_screen_geometry("primary", pri, all_geos),
+            (0, 0, 1920, 1080),
+        )
+        self.assertEqual(
+            WinDesktopCanvasWindow._select_target_screen_geometry("secondary", pri, all_geos),
+            (-1366, 0, 1366, 768),
+        )
+        # Single-monitor fallback for secondary mode
+        self.assertEqual(
+            WinDesktopCanvasWindow._select_target_screen_geometry(
+                "secondary", (0, 0, 1366, 768), [(0, 0, 1366, 768, True)]
+            ),
+            (0, 0, 1366, 768),
+        )
+        # Span/all keep primary canvas
+        self.assertEqual(
+            WinDesktopCanvasWindow._select_target_screen_geometry("all", pri, all_geos),
+            (0, 0, 1920, 1080),
+        )
+        self.assertEqual(
+            WinDesktopCanvasWindow._select_target_screen_geometry("span", pri, all_geos),
+            (0, 0, 1920, 1080),
+        )
+
+    @unittest.skipUnless(_HAS_CANVAS_STACK, "Requires PyQt5 + cairo + numpy")
     def test_zorder_anchor_and_place_skips_elevated_uipi_windows(self):
         from src.canvas.win_window import (
             _HWND_TOP,

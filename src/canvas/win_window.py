@@ -250,12 +250,13 @@ class WinDesktopCanvasWindow(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setWindowTitle("DesktopSuite Canvas Overlay")
 
-        # Full screen coverage
-        screen = QApplication.primaryScreen()
-        geo = screen.geometry() if screen else None
-        self.width = geo.width() if geo else 1920
-        self.height = geo.height() if geo else 1080
-        self.setGeometry(geo.x() if geo else 0, geo.y() if geo else 0, self.width, self.height)
+        # Cover target monitor (primary by default, or secondary when display_mode="secondary")
+        target_geo = self._resolve_target_screen_geometry()
+        if target_geo is not None:
+            self._target_x, self._target_y, self.width, self.height = target_geo
+        else:
+            self._target_x, self._target_y, self.width, self.height = 0, 0, 1920, 1080
+        self.setGeometry(self._target_x, self._target_y, self.width, self.height)
 
         # Dual Cairo-Qt zero-copy surfaces:
         #   _static_surface caches unmasked clock + date + background (rebuilt ~1x/min or 1x/sec)
@@ -301,13 +302,16 @@ class WinDesktopCanvasWindow(QWidget):
         self._timer.start(40)
 
         log.info(
-            "WinDesktopCanvasWindow initialised (%dx%d, hwnd=0x%X, theme=%r, positions=%s)",
-            self.width, self.height, int(self.winId()), getattr(self.theme, "name", "?"), self.drag.components,
+            "WinDesktopCanvasWindow initialised (%d,%d %dx%d, hwnd=0x%X, theme=%r, positions=%s)",
+            self._target_x, self._target_y, self.width, self.height, int(self.winId()),
+            getattr(self.theme, "name", "?"), self.drag.components,
         )
 
     def start(self) -> None:
         log.info("WinDesktopCanvasWindow.start()")
         self.show()
+        if self.x() != self._target_x or self.y() != self._target_y or super().width() != self.width or super().height() != self.height:
+            self.setGeometry(self._target_x, self._target_y, self.width, self.height)
         self._configure_native_window_attrs()
         self._install_win_event_hooks()
         self.lower_to_desktop(force=True)
@@ -356,48 +360,91 @@ class WinDesktopCanvasWindow(QWidget):
             self._shared_surface.clear_transparent()
         self.update()
 
+    @staticmethod
+    def _select_target_screen_geometry(
+        display_mode: str,
+        primary_geo: Optional[tuple[int, int, int, int]],
+        all_geos: list[tuple[int, int, int, int, bool]],
+    ) -> Optional[tuple[int, int, int, int]]:
+        """Choose (x, y, w, h) for the canvas overlay to match WinWallpaperEngine's target monitor."""
+        mode = (display_mode or "primary").strip().lower()
+        if mode == "secondary":
+            sec = [g for g in all_geos if not g[4] and g[2] > 0 and g[3] > 0]
+            sec.sort(key=lambda g: (g[0], g[1]))
+            if sec:
+                return (sec[0][0], sec[0][1], sec[0][2], sec[0][3])
+        if primary_geo is not None and primary_geo[2] > 0 and primary_geo[3] > 0:
+            return primary_geo
+        for g in all_geos:
+            if g[2] > 0 and g[3] > 0:
+                return (g[0], g[1], g[2], g[3])
+        return None
+
+    def _resolve_target_screen_geometry(self) -> Optional[tuple[int, int, int, int]]:
+        display_mode = str(self.cfg.get("wallpaper.display_mode") or "primary")
+        pri = QApplication.primaryScreen()
+        pg = pri.geometry() if pri is not None else None
+        pri_geo = (pg.x(), pg.y(), pg.width(), pg.height()) if pg is not None else None
+        all_geos: list[tuple[int, int, int, int, bool]] = []
+        for s in QApplication.screens():
+            sg = s.geometry()
+            tup = (sg.x(), sg.y(), sg.width(), sg.height())
+            is_pri = (s == pri) or (pri_geo is not None and tup == pri_geo)
+            all_geos.append((tup[0], tup[1], tup[2], tup[3], is_pri))
+        return self._select_target_screen_geometry(display_mode, pri_geo, all_geos)
+
     def sync_screen_geometry(self) -> bool:
-        """Resize overlay surfaces cleanly when the primary display changes or resizes."""
+        """Move and resize overlay surfaces cleanly when the target display or display_mode changes."""
         if self._stopping:
             return False
-        screen = QApplication.primaryScreen()
-        geo = screen.geometry() if screen else None
-        if geo is None:
+        target_geo = self._resolve_target_screen_geometry()
+        if target_geo is None:
             return False
-        new_x, new_y, new_w, new_h = geo.x(), geo.y(), geo.width(), geo.height()
+        new_x, new_y, new_w, new_h = target_geo
         if new_w <= 0 or new_h <= 0:
             return False
-        if new_w == self.width and new_h == self.height and self.x() == new_x and self.y() == new_y:
+        if (
+            new_w == self.width
+            and new_h == self.height
+            and self._target_x == new_x
+            and self._target_y == new_y
+            and self.x() == new_x
+            and self.y() == new_y
+        ):
             return False
         log.info(
             "WinDesktopCanvasWindow display changed: (%d,%d %dx%d) -> (%d,%d %dx%d)",
             self.x(), self.y(), self.width, self.height, new_x, new_y, new_w, new_h,
         )
+        size_changed = (new_w != self.width or new_h != self.height)
+        self._target_x = new_x
+        self._target_y = new_y
         self.width = new_w
         self.height = new_h
         self.setGeometry(new_x, new_y, new_w, new_h)
-        from src.core.win7_font_engine import SharedCairoQtSurface
-        self._ctx = None
-        self._surface = None
-        self._static_ctx = None
-        self._static_cairo = None
-        self._depth_scratch_ctx = None
-        self._depth_scratch_cairo = None
-        for attr in ("_shared_surface", "_static_surface", "_depth_scratch"):
-            old = getattr(self, attr, None)
-            if old is not None:
-                old.dispose()
-                setattr(self, attr, None)
-        self._shared_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
-        self._static_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
-        self._ctx = self._shared_surface.create_context()
-        self._surface = self._shared_surface.cairo_surface
-        self._static_ctx = self._static_surface.create_context()
-        self._static_cairo = self._static_surface.cairo_surface
-        self._depth_mask.invalidate()
-        self._depth_key = None
-        self._static_key = None
-        self._force_full_repaint = True
+        if size_changed:
+            from src.core.win7_font_engine import SharedCairoQtSurface
+            self._ctx = None
+            self._surface = None
+            self._static_ctx = None
+            self._static_cairo = None
+            self._depth_scratch_ctx = None
+            self._depth_scratch_cairo = None
+            for attr in ("_shared_surface", "_static_surface", "_depth_scratch"):
+                old = getattr(self, attr, None)
+                if old is not None:
+                    old.dispose()
+                    setattr(self, attr, None)
+            self._shared_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
+            self._static_surface = SharedCairoQtSurface(self.width, self.height, self._font_registry)
+            self._ctx = self._shared_surface.create_context()
+            self._surface = self._shared_surface.cairo_surface
+            self._static_ctx = self._static_surface.create_context()
+            self._static_cairo = self._static_surface.cairo_surface
+            self._depth_mask.invalidate()
+            self._depth_key = None
+            self._static_key = None
+            self._force_full_repaint = True
         self.lower_to_desktop(force=True)
         self.update()
         return True
@@ -1045,8 +1092,8 @@ class WinDesktopCanvasWindow(QWidget):
                     wp = _WINDOWPOS.from_address(int(msg.lParam))
                     wp.flags &= ~_SWP_HIDEWINDOW
                     if (wp.flags & _SWP_NOMOVE) == 0 and (wp.x <= -10000 or wp.y <= -10000):
-                        wp.x = 0
-                        wp.y = 0
+                        wp.x = self._target_x
+                        wp.y = self._target_y
                         wp.cx = self.width
                         wp.cy = self.height
                 elif msg.message == _WM_SIZE and msg.wParam == _SIZE_MINIMIZED:

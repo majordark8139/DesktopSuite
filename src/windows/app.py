@@ -155,9 +155,8 @@ class WinAppController:
             self._gui_app.primaryScreenChanged.connect(self._schedule_display_reconfigure)
             self._gui_app.screenAdded.connect(self._schedule_display_reconfigure)
             self._gui_app.screenRemoved.connect(self._schedule_display_reconfigure)
-            pri = self._gui_app.primaryScreen()
-            if pri is not None:
-                pri.geometryChanged.connect(self._schedule_display_reconfigure)
+            for scr in self._gui_app.screens():
+                scr.geometryChanged.connect(self._schedule_display_reconfigure)
         except Exception as exc:
             log.debug("Could not hook display hotplug signals: %s", exc)
 
@@ -170,13 +169,12 @@ class WinAppController:
             return
         log.info("Display topology change detected; re-syncing canvas & wallpaper")
         try:
-            pri = self._gui_app.primaryScreen()
-            if pri is not None:
+            for scr in self._gui_app.screens():
                 try:
-                    pri.geometryChanged.disconnect(self._schedule_display_reconfigure)
+                    scr.geometryChanged.disconnect(self._schedule_display_reconfigure)
                 except Exception:
                     pass
-                pri.geometryChanged.connect(self._schedule_display_reconfigure)
+                scr.geometryChanged.connect(self._schedule_display_reconfigure)
         except Exception:
             pass
         if self.canvas is not None:
