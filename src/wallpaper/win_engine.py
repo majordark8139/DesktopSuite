@@ -851,8 +851,8 @@ class WinWallpaperEngine:
         ],
     }
 
-    @staticmethod
     def _build_cmd(
+        self,
         mpv_bin: str,
         mpv_title: str,
         video_path: str,
@@ -869,6 +869,8 @@ class WinWallpaperEngine:
         pos_x: int = 0,
         pos_y: int = 0,
     ) -> list[str]:
+        eff_pipe = pipe_path if pipe_path is not None else self.ipc_pipe_path
+        eff_log = log_path if log_path is not None else self.log_path
         if backend in self._GPU_BACKEND_FLAGS:
             vo_flags = list(self._GPU_BACKEND_FLAGS[backend])
             msg_level = "all=v"  # Capture full GPU context / hwdec init diagnostics cleanly
@@ -904,8 +906,8 @@ class WinWallpaperEngine:
             "--keep-open=yes",
             f"--speed={speed:.2f}",
             f"--volume={volume}",
-            f"--input-ipc-server={pipe_path}",
-            f"--log-file={log_path}",
+            f"--input-ipc-server={eff_pipe}",
+            f"--log-file={eff_log}",
             f"--msg-level={msg_level}",
         ]
         if screen_w > 0 and screen_h > 0:
